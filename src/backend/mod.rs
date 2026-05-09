@@ -136,7 +136,12 @@ impl RunSummary {
 }
 
 /// Closed set of error codes per REQ-BACKEND-9.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+///
+/// Unlike [`BackendError`], the *code* enum derives [`Deserialize`]: the code is
+/// a plain classification value, not authority-laden runner output. The response
+/// frontmatter (REQ-RESPONSE-12) stores `error_code` and recovery (Phase 5)
+/// reads it back, which requires symmetric serde.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BackendErrorCode {
     /// The run was cancelled (cooperative cancellation observed).

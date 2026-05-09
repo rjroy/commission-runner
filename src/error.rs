@@ -17,6 +17,10 @@ pub enum Error {
     #[error("Backend error: {0}")]
     Backend(#[from] crate::backend::BackendError),
 
+    /// Response file generation/recovery failure.
+    #[error("Response error: {0}")]
+    Response(#[from] crate::response::ResponseError),
+
     /// State-database failure (migrations, transactions, CLI subcommands).
     #[error("State error: {0}")]
     State(#[from] crate::state::StateError),
