@@ -1,7 +1,7 @@
 ---
 title: Claude SDK Backend
 date: 2026-05-08
-status: draft
+status: approved
 tags: [backend, claude, agent-sdk, claude-cli, rust]
 modules: [commission-runner]
 related: [.lore/work/specs/commission-runner-service.md, .lore/work/specs/backend-trait.md, .lore/work/specs/global-config-schema.md, .lore/work/specs/response-format.md]

@@ -1,7 +1,7 @@
 ---
 title: Backend Trait
 date: 2026-05-08
-status: draft
+status: approved
 tags: [trait, backend, agent, plugin-api, rust]
 modules: [commission-runner]
 related: [.lore/work/specs/commission-runner-service.md]

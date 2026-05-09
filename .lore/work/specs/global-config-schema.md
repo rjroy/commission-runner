@@ -1,7 +1,7 @@
 ---
 title: Global Config Schema
 date: 2026-05-08
-status: draft
+status: approved
 tags: [config, schema, toml, runner, operator-interface]
 modules: [commission-runner]
 related: [.lore/work/specs/commission-runner-service.md, .lore/work/specs/backend-trait.md]

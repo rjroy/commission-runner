@@ -1,7 +1,7 @@
 ---
 title: Commission Runner Service
 date: 2026-05-08
-status: draft
+status: approved
 tags: [service, file-watcher, agent-runner, rust, daemon]
 modules: [commission-runner]
 req-prefix: RUNNER
@@ -52,14 +52,14 @@ The service is the substrate. Concrete agent backends (Claude Agent SDK, CLI sub
 
 ### Backend dispatch
 
-- REQ-RUNNER-13: Backends implement a trait with a single async entry point that accepts an intent (frontmatter + body + resolved config) and returns a structured agent run record (sequence of turns + final result + status). [STUB: backend-trait]
-- REQ-RUNNER-14: At least one backend implementation is required for the service to be useful, but the trait and dispatch mechanism are independent of any specific implementation. Concrete backends are specified separately. [STUB: claude-sdk-backend]
+- REQ-RUNNER-13: Backends implement a trait with a single async entry point that accepts an intent (frontmatter + body + resolved config) and returns a structured agent run record (sequence of turns + final result + status). The trait contract and registry are defined in the backend-trait spec.
+- REQ-RUNNER-14: At least one backend implementation is required for the service to be useful, but the trait and dispatch mechanism are independent of any specific implementation. Concrete backends are specified separately; the first such backend is defined in the claude-sdk-backend spec.
 - REQ-RUNNER-15: A backend invocation that panics or returns an error MUST be caught and converted to a `failed` state with the error captured in the response file. The service MUST continue processing subsequent intents.
 
 ### Response output
 
 - REQ-RUNNER-16: For each processed intent, the service writes a single response file to that directory's configured response dir. The response filename derives from the intent stem with a `.response.md` (or analogous) suffix so the correlation is obvious from the filename alone.
-- REQ-RUNNER-17: A response file contains: frontmatter referencing the intent's `intent_id` (scalar, per REQ-RUNNER-12), descriptive snapshots of `dir_name` and `filename` at processing time, path, content hash, timestamps, backend, final status, and duration; followed by a structured log of agent turns (each turn timestamped with role and content); followed by the final result block. [STUB: response-format]
+- REQ-RUNNER-17: A response file contains: frontmatter referencing the intent's `intent_id` (scalar, per REQ-RUNNER-12), descriptive snapshots of `dir_name` and `filename` at processing time, path, content hash, timestamps, backend, final status, and duration; followed by a structured log of agent turns (each turn timestamped with role and content); followed by the final result block. The exact frontmatter fields and turn-log schema are defined in the response-format spec.
 - REQ-RUNNER-18: A response is also written for `failed` and `malformed` outcomes, with status set accordingly and the body containing the error context (and any partial agent log captured before failure). Exception: the pre-existing response collision verdict (response-format spec REQ-RESPONSE-3) preserves the prior response file and writes nothing new; the state DB carries the alarm.
 
 ### Concurrency
@@ -85,7 +85,7 @@ The service is the substrate. Concrete agent backends (Claude Agent SDK, CLI sub
 | Successful response written | Backend returns a result for an intent | Response file in the intent's response dir |
 | Failed response written | Backend errors or panics | Response file in the intent's response dir, status=failed |
 | Malformed intent recorded | Intent file lacks valid frontmatter | State DB entry; response file with status=malformed |
-| Backend invocation | Service dispatches an intent for processing | [STUB: backend-trait] |
+| Backend invocation | Service dispatches an intent for processing | Backend trait entry point (see backend-trait spec) |
 | Clean shutdown | Service receives SIGINT/SIGTERM | Process exits 0 after draining workers |
 
 ## Success Criteria
@@ -119,18 +119,19 @@ The service is the substrate. Concrete agent backends (Claude Agent SDK, CLI sub
 
 - Rust. Async runtime (tokio assumed) since backends will likely be I/O-bound.
 - The service is single-process, single-host. No distributed coordination.
-- The state DB choice is an implementation detail but must support concurrent writes across worker tasks (sqlite with WAL is a reasonable default; design TBD). [STUB: state-db-choice]
+- The state DB technology and schema are defined in the state-db-choice spec; it must support concurrent writes across worker tasks.
 - File watching uses an OS-native notification crate; service must also tolerate notification loss with periodic directory scans.
 - The natural key behind `intent_id` (REQ-RUNNER-12) is byte-exact and case-sensitive on `(dir_name, filename)`. Operators on case-insensitive or Unicode-normalizing filesystems (e.g., macOS APFS defaults: case-insensitive, NFD normalization on disk) must ensure their intent file basenames remain unique under the filesystem's equivalence rules. The service does not normalize the natural key before storing it; deploying on a filesystem with weaker uniqueness than byte-exact may produce surprising natural-key collisions or misses (the same `intent_id` row could be returned for two filenames the filesystem considers equivalent).
-- This spec defines the runner. Backend implementations, the global config schema, the response file schema, and the state DB schema are stubs to be specified separately.
+- This spec defines the runner. The backend trait, the first concrete backend (Claude SDK), the global config schema, the response file schema, and the state DB schema are specified separately (see Context for the full list).
 
 ## Context
 
-No prior `.lore/` artifacts exist for this project (greenfield). This spec is the entry-point document.
+This spec is the entry-point document for the project. The five stubs it originally spawned have all been resolved by sibling specs:
 
-Open stubs spawned by this spec:
-- [STUB: backend-trait] - The async trait backends implement, including the agent-run record type.
-- [STUB: claude-sdk-backend] - First concrete backend; exact shape of its config block.
-- [STUB: response-format] - Exact frontmatter fields and turn-log schema for response files.
-- [STUB: state-db-choice] - State DB technology and schema.
-- [STUB: global-config-schema] - Full schema for the global config file (paths, backend selectors, log config, override-allowed sets per backend).
+- `backend-trait.md` (req-prefix BACKEND) — async trait, registry, and agent-run record type. Resolves the backend-trait stub at REQ-RUNNER-13 and the Exit Points "Backend invocation" row.
+- `claude-sdk-backend.md` (req-prefix CLAUDE) — first concrete backend, its config block, override-allowed fields, and Claude Agent SDK event mapping. Resolves the claude-sdk-backend stub at REQ-RUNNER-14.
+- `response-format.md` (req-prefix RESPONSE) — frontmatter fields, turn-log schema, and the pre-existing-response collision verdict referenced by REQ-RUNNER-18. Resolves the response-format stub at REQ-RUNNER-17.
+- `state-db-choice.md` (req-prefix STATE) — state DB technology, schema, and the natural-key uniqueness guarantee referenced by REQ-RUNNER-12. Resolves the state-db-choice stub in Constraints.
+- `global-config-schema.md` (req-prefix CONFIG) — full schema for the global config file, including the service-wide state DB path referenced by REQ-RUNNER-4. Resolves the global-config-schema stub at REQ-RUNNER-4.
+
+No new stubs were introduced by the resolving specs; all cross-references between siblings stay within the five names above.

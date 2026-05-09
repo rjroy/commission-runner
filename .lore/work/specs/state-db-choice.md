@@ -1,7 +1,7 @@
 ---
 title: State Database
 date: 2026-05-08
-status: draft
+status: approved
 tags: [database, sqlite, state, persistence, schema, migrations, cli]
 modules: [commission-runner]
 related: [.lore/work/specs/commission-runner-service.md, .lore/work/specs/global-config-schema.md, .lore/work/specs/response-format.md]

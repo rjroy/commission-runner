@@ -1,7 +1,7 @@
 ---
 title: Response File Format
 date: 2026-05-08
-status: draft
+status: approved
 tags: [format, response, jsonl, markdown, crash-safety, schema]
 modules: [commission-runner]
 related: [.lore/work/specs/commission-runner-service.md, .lore/work/specs/backend-trait.md]
