@@ -9,5 +9,6 @@
 pub mod backend;
 pub mod error;
 pub mod log;
+pub mod state;
 
 pub use error::{Error, Result};

@@ -23,6 +23,10 @@ async-trait = "0.1"
 futures = "0.3"
 jsonschema = { version = "0.18", features = ["draft202012"] }
 chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4", features = ["derive"] }
+# CVE-2025-6965: rusqlite < 0.37.0 bundles SQLite < 3.50.2 (memory corruption on aggregate
+# terms exceeding column count). Do not relax this floor without bumping bundled SQLite.
+rusqlite = { version = "0.37", features = ["bundled", "chrono", "serde_json"] }
 
 [dev-dependencies]
 tokio-test = "0.4"

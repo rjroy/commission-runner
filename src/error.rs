@@ -16,6 +16,10 @@ pub enum Error {
     /// Backend run failure surfaced from a `Backend` implementation.
     #[error("Backend error: {0}")]
     Backend(#[from] crate::backend::BackendError),
+
+    /// State-database failure (migrations, transactions, CLI subcommands).
+    #[error("State error: {0}")]
+    State(#[from] crate::state::StateError),
 }
 
 /// Crate-wide `Result` alias bound to [`Error`].
