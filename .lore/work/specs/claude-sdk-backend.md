@@ -32,7 +32,7 @@ This spec defines the backend's selector string, configuration block, override-a
 ### Runtime dependency
 
 - REQ-CLAUDE-3: This backend depends on the `claude` CLI being installed and authenticated on the host running the service. The CLI is the actual transport to Anthropic's API; the SDK is a Rust shim. The backend does NOT manage API keys directly. Authentication is whatever `claude` is configured to use (interactive login state on disk, environment variable, etc.).
-- REQ-CLAUDE-4: The backend's factory (called once per dir at construction time) probes for the CLI: it locates the `claude` binary on `PATH` (or at a config-supplied path, REQ-CLAUDE-9) and invokes a lightweight version check. A missing or non-executable CLI causes the factory to return `BackendError { code: internal }` with a message naming the path searched, which the runner reports as failed-to-start for that dir (parent spec REQ-RUNNER-6).
+- REQ-CLAUDE-4: The backend's factory (called once per dir at construction time) probes for the CLI: it locates the `claude` binary on `PATH` (or at a config-supplied path, `claude_cli_path` per REQ-CLAUDE-5) and invokes a lightweight version check. A missing or non-executable CLI causes the factory to return `BackendError { code: internal }` with a message naming the path searched, which the runner reports as failed-to-start for that dir (parent spec REQ-RUNNER-6).
 
 ### Configuration block
 
@@ -85,9 +85,7 @@ This spec defines the backend's selector string, configuration block, override-a
   - Any other SDK message variant → ignored at the turn level. The backend logs a `debug`-level entry naming the variant so unmapped types surface during development; in production this is silent.
 - REQ-CLAUDE-13: The `RunSummary` returned on success (backend-trait spec REQ-BACKEND-8) is populated from `Message::Result`:
   - `status`: `succeeded`.
-  - `token_usage.input`: input tokens reported by the SDK; null if the SDK does not report.
-  - `token_usage.output`: output tokens reported by the SDK; null if the SDK does not report.
-  - `token_usage.total`: input + output if both reported; otherwise null.
+  - `token_usage`: populated as `{ input, output, total: input + output }` only when the SDK reports both input and output token counts in `Message::Result`. If either is missing, `token_usage` is set to `None` (the entire field absent). Per backend-trait spec REQ-BACKEND-8, partial reporting is not supported.
   - `duration_ms`: backend-measured wall-clock duration of `run` (start of step 1 to start of step 8 in REQ-CLAUDE-10).
 
 ### Cancellation
@@ -97,7 +95,7 @@ This spec defines the backend's selector string, configuration block, override-a
   2. Calls `client.interrupt()` and awaits up to `cancellation_grace_secs`.
   3. Calls `client.disconnect()` (best-effort; ignore errors).
   4. Closes the sink.
-  5. Returns `BackendError { code: cancelled }`.
+  5. Returns `BackendError { code: cancelled, duration_ms: <backend-measured ms from start of REQ-CLAUDE-10 step 1 to the cancellation point>, ... }`. The same `duration_ms` semantics apply to every other `BackendError` returned by this backend (REQ-CLAUDE-15 paths): backend-measured wall-clock from run start to the moment the error is constructed.
 - REQ-CLAUDE-14a: Hard-abort cleanup caveat. If the runner's hard-abort enforcement (backend-trait spec REQ-BACKEND-11) fires because the grace window expired, the task running this backend is cancelled at whatever await point it currently holds. Rust's async runtime does NOT guarantee that `Drop` runs on values held across that await point; in particular, the `ClaudeClient`'s `Drop` handler may not execute and the `claude` subprocess may be left running. Implementers MUST treat subprocess cleanup as best-effort under hard-abort, and SHOULD prefer to honor the grace window cleanly within `interrupt()` rather than rely on `Drop`. Operators who observe orphan `claude` processes after a hard-abort should treat them as expected (not a bug) and use OS-level reaping if needed.
 
 ### Error classification

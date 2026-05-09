@@ -38,8 +38,8 @@ The service is the substrate. Concrete agent backends (Claude Agent SDK, CLI sub
 
 ### Intent file detection
 
-- REQ-RUNNER-7: The service detects new intent files in each watched directory using filesystem notifications and processes them in arrival order within that directory.
-- REQ-RUNNER-8: An intent file is a markdown file (`.md` extension) with YAML frontmatter. The frontmatter includes at minimum a stable identifier; the body is the prompt or instruction payload. Files lacking valid frontmatter are recorded as malformed in the state DB and not processed.
+- REQ-RUNNER-7: The service detects new intent files in each watched directory using filesystem notifications and processes them in arrival order within that directory. Only files with a `.md` extension whose basename does not start with `.` are considered intent files; all other directory entries (dotfiles, non-.md files, subdirectories) are silently ignored at the event level and never produce state DB rows.
+- REQ-RUNNER-8: An intent file is a markdown file (`.md` extension) that begins with a YAML frontmatter block delimited by `---` lines. The delimiters are required; the block between them MAY be empty (no fields). When fields are present, they are interpreted per the per-backend override-allowed set (REQ-RUNNER-5). The body following the closing delimiter is the prompt or instruction payload. Files that are missing the opening delimiter, are missing the closing delimiter, or contain unparseable YAML between them are recorded as `malformed` in the state DB and not processed.
 - REQ-RUNNER-9: Intent files are not modified, moved, or deleted by the service. The intent directory is read-only from the service's perspective.
 
 ### State tracking
@@ -47,8 +47,8 @@ The service is the substrate. Concrete agent backends (Claude Agent SDK, CLI sub
 - REQ-RUNNER-10: The service maintains a state record for each intent identifying its lifecycle stage: `pending`, `in_progress`, `succeeded`, `failed`, `malformed`. State persists across restarts.
 - REQ-RUNNER-11: On startup or directory rescan, the service skips any intent whose state record indicates a terminal status (`succeeded`, `failed`, `malformed`). Operator clears or deletes the state entry to trigger reprocessing.
 - REQ-RUNNER-11a: On startup, any state record left in `in_progress` (from a prior crash or unclean shutdown) is transitioned to `failed` with an error noting that the prior run did not complete. The corresponding response file (if any partial was written) is overwritten with a failure response. Operator-driven retry is the recovery path, consistent with REQ-RUNNER-22 and REQ-RUNNER-23.
-- REQ-RUNNER-12: State records key intents by their frontmatter `id` field, which is required and operator-assigned. The content hash is recorded alongside as an audit field (so the response can identify which version of the intent body produced the output) but is not part of the lookup key. Editing a pending intent's body keeps the same state record; changing the `id` creates a new record and the old one is orphaned.
-- REQ-RUNNER-12a: An intent file whose frontmatter `id` collides with an existing record in the same intent directory is recorded as a `malformed` (duplicate-id) outcome and not processed. Operator resolves by editing the new intent's id or clearing the prior state entry. Cross-directory id collisions are permitted (state-db-choice spec REQ-STATE-5/6).
+- REQ-RUNNER-12b: When the worker dequeues a `pending` record and is about to transition it to `in_progress`, it first looks up the intent's natural key `(dir_name, filename)` from the intents table by `intent_id` and verifies the intent file exists at `{dir_path}/{filename}` (where `dir_path` is the configured intent dir for `dir_name`). If the file is absent (deleted between detection and dispatch), the worker transitions the record directly to `failed` with `error_code: internal` and `error_message: "intent file no longer present"`, writes a corresponding failure response file per REQ-RUNNER-18, and continues with the next intent. The startup recovery sweep (REQ-RUNNER-11a) and any periodic dir scan apply the same check to all `pending` rows so an orphaned `pending` record cannot persist indefinitely.
+- REQ-RUNNER-12: An intent's id is a scalar `intent_id`, a generated integer allocated by the state DB when the runner first observes an intent file. The natural key behind `intent_id` is the pair `(dir_name, filename)`: `dir_name` is the unique name of the intent directory from global config (REQ-RUNNER-4); `filename` is the basename of the `.md` file within that directory. The natural key is recorded in the state DB at the moment `intent_id` is generated and is unique across the DB (state-db-choice spec REQ-STATE-5). Cross-directory filename reuse is permitted; it produces a distinct natural key and therefore a distinct `intent_id`. State records and any other DB rows that pertain to a specific intent reference it by `intent_id`; the natural key is looked up via the intents table only when the runner needs the actual filesystem path. The content hash of the intent file is recorded as an audit field alongside the state record (so the response can identify which version of the intent body produced the output) but is not part of identity. Editing a pending intent's body keeps the same `intent_id` (same natural key); renaming the file changes the natural key, which causes the next observation to allocate a new `intent_id` and therefore a new state record, leaving the prior `intent_id` orphaned.
 
 ### Backend dispatch
 
@@ -59,8 +59,8 @@ The service is the substrate. Concrete agent backends (Claude Agent SDK, CLI sub
 ### Response output
 
 - REQ-RUNNER-16: For each processed intent, the service writes a single response file to that directory's configured response dir. The response filename derives from the intent stem with a `.response.md` (or analogous) suffix so the correlation is obvious from the filename alone.
-- REQ-RUNNER-17: A response file contains: frontmatter referencing the intent (path, id, content hash, timestamps, backend, final status, duration), followed by a structured log of agent turns (each turn timestamped with role and content), followed by the final result block. [STUB: response-format]
-- REQ-RUNNER-18: A response is also written for `failed` and `malformed` outcomes, with status set accordingly and the body containing the error context (and any partial agent log captured before failure).
+- REQ-RUNNER-17: A response file contains: frontmatter referencing the intent's `intent_id` (scalar, per REQ-RUNNER-12), descriptive snapshots of `dir_name` and `filename` at processing time, path, content hash, timestamps, backend, final status, and duration; followed by a structured log of agent turns (each turn timestamped with role and content); followed by the final result block. [STUB: response-format]
+- REQ-RUNNER-18: A response is also written for `failed` and `malformed` outcomes, with status set accordingly and the body containing the error context (and any partial agent log captured before failure). Exception: the pre-existing response collision verdict (response-format spec REQ-RESPONSE-3) preserves the prior response file and writes nothing new; the state DB carries the alarm.
 
 ### Concurrency
 
@@ -96,7 +96,8 @@ The service is the substrate. Concrete agent backends (Claude Agent SDK, CLI sub
 - [ ] Two intent files dropped into the same dir back-to-back are processed in arrival order, one at a time.
 - [ ] Restarting the service mid-run does not re-process intents whose state is terminal. Any intent left in `in_progress` is transitioned to `failed` on startup with a "did not complete" error and a corresponding failure response file (per REQ-RUNNER-11a).
 - [ ] A backend that errors produces a `failed` response file and does not block subsequent intents.
-- [ ] A malformed intent (missing frontmatter) is recorded as malformed and does not crash the worker.
+- [ ] A malformed intent (missing either delimiter, or unparseable YAML between them) is recorded as malformed and does not crash the worker.
+- [ ] An intent file deleted after detection but before dispatch causes the corresponding `pending` record to transition to `failed` with the "intent file no longer present" message, both at runtime (next dispatch attempt or scan) and at startup (recovery sweep covers all `pending` rows).
 - [ ] Editing the global config to add a new dir results in the new dir being watched without restart; removing a dir drains its worker cleanly.
 - [ ] Per-intent frontmatter overrides for allowed fields take effect for that intent only.
 - [ ] State DB survives a service crash; on restart, no work is lost or duplicated.
@@ -120,6 +121,7 @@ The service is the substrate. Concrete agent backends (Claude Agent SDK, CLI sub
 - The service is single-process, single-host. No distributed coordination.
 - The state DB choice is an implementation detail but must support concurrent writes across worker tasks (sqlite with WAL is a reasonable default; design TBD). [STUB: state-db-choice]
 - File watching uses an OS-native notification crate; service must also tolerate notification loss with periodic directory scans.
+- The natural key behind `intent_id` (REQ-RUNNER-12) is byte-exact and case-sensitive on `(dir_name, filename)`. Operators on case-insensitive or Unicode-normalizing filesystems (e.g., macOS APFS defaults: case-insensitive, NFD normalization on disk) must ensure their intent file basenames remain unique under the filesystem's equivalence rules. The service does not normalize the natural key before storing it; deploying on a filesystem with weaker uniqueness than byte-exact may produce surprising natural-key collisions or misses (the same `intent_id` row could be returned for two filenames the filesystem considers equivalent).
 - This spec defines the runner. Backend implementations, the global config schema, the response file schema, and the state DB schema are stubs to be specified separately.
 
 ## Context
