@@ -4,7 +4,7 @@ date: 2026-05-08
 status: draft
 tags: [plan, config, toml, hot-reload, env-interpolation, redaction]
 modules: [commission-runner]
-related: [.lore/work/specs/global-config-schema.md, .lore/work/plans/foundation-and-backend-trait.md]
+related: [.lore/work/specs/global-config-schema.md, .lore/work/plans/foundation-and-backend-trait.md, .lore/work/audits/global-config-schema.md]
 ---
 
 # Plan: Global Config Schema

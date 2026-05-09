@@ -4,7 +4,7 @@ date: 2026-05-08
 status: draft
 tags: [plan, backend, trait, foundation, rust, tokio]
 modules: [commission-runner]
-related: [.lore/work/specs/backend-trait.md, .lore/work/specs/commission-runner-service.md]
+related: [.lore/work/specs/backend-trait.md, .lore/work/specs/commission-runner-service.md, .lore/work/audits/foundation-and-backend-trait.md]
 ---
 
 # Plan: Foundation and Backend Trait

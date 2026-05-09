@@ -9,7 +9,8 @@ related: [
   .lore/work/plans/foundation-and-backend-trait.md,
   .lore/work/plans/state-db-choice.md,
   .lore/work/plans/response-format.md,
-  .lore/work/plans/global-config-schema.md
+  .lore/work/plans/global-config-schema.md,
+  .lore/work/audits/commission-runner-service.md
 ]
 ---
 

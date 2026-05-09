@@ -7,7 +7,8 @@ modules: [commission-runner]
 related: [
   .lore/work/specs/claude-sdk-backend.md,
   .lore/work/plans/foundation-and-backend-trait.md,
-  .lore/work/plans/commission-runner-service.md
+  .lore/work/plans/commission-runner-service.md,
+  .lore/work/audits/claude-sdk-backend.md
 ]
 ---
 

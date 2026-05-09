@@ -4,7 +4,7 @@ date: 2026-05-08
 status: draft
 tags: [plan, state, sqlite, rusqlite, persistence, migrations, cli]
 modules: [commission-runner]
-related: [.lore/work/specs/state-db-choice.md, .lore/work/plans/foundation-and-backend-trait.md]
+related: [.lore/work/specs/state-db-choice.md, .lore/work/plans/foundation-and-backend-trait.md, .lore/work/audits/state-db-choice.md]
 ---
 
 # Plan: State Database

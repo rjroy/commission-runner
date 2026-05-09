@@ -4,7 +4,7 @@ date: 2026-05-08
 status: draft
 tags: [plan, response, sidecar, jsonl, frontmatter, atomic-write, recovery]
 modules: [commission-runner]
-related: [.lore/work/specs/response-format.md, .lore/work/plans/foundation-and-backend-trait.md, .lore/work/plans/state-db-choice.md]
+related: [.lore/work/specs/response-format.md, .lore/work/plans/foundation-and-backend-trait.md, .lore/work/plans/state-db-choice.md, .lore/work/audits/response-format.md]
 ---
 
 # Plan: Response File Format
