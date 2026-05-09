@@ -1,0 +1,22 @@
+//! Crate-wide error type. Module-specific variants are added by their owning plans.
+
+use thiserror::Error;
+
+/// Top-level error returned across the crate's public surface.
+#[derive(Debug, Error)]
+pub enum Error {
+    /// I/O failure surfaced from the standard library.
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+
+    /// JSON (de)serialization failure surfaced from `serde_json`.
+    #[error("JSON error: {0}")]
+    Json(#[from] serde_json::Error),
+
+    /// Backend run failure surfaced from a `Backend` implementation.
+    #[error("Backend error: {0}")]
+    Backend(#[from] crate::backend::BackendError),
+}
+
+/// Crate-wide `Result` alias bound to [`Error`].
+pub type Result<T> = std::result::Result<T, Error>;

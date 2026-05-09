@@ -1,0 +1,32 @@
+[package]
+name = "commission-runner"
+edition = "2021"
+version = "0.1.0"
+
+[[bin]]
+name = "commission-runner"
+path = "src/main.rs"
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+tokio = { version = "1", features = ["full"] }
+tokio-util = { version = "0.7", default-features = false }
+tracing = "0.1"
+# RUSTSEC-2025-0055: ANSI injection fixed in 0.3.20. Do not relax this floor.
+tracing-subscriber = { version = "0.3.20", features = ["env-filter", "json"] }
+thiserror = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+async-trait = "0.1"
+futures = "0.3"
+jsonschema = { version = "0.18", features = ["draft202012"] }
+chrono = { version = "0.4", features = ["serde"] }
+
+[dev-dependencies]
+tokio-test = "0.4"
+tempfile = "3"
+
+[features]
+test-fixtures = []

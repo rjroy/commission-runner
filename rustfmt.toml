@@ -1,0 +1,4 @@
+edition = "2021"
+
+# imports_granularity = "Module"   # nightly-only; re-enable when CI runs nightly fmt
+# group_imports = "StdExternalCrate"
