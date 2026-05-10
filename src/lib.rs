@@ -7,6 +7,7 @@
 //! is a thin entry point that delegates into modules declared here.
 
 pub mod backend;
+pub mod config;
 pub mod error;
 pub mod log;
 pub mod response;

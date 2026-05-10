@@ -1,0 +1,4 @@
+schema_version = 1
+
+[globals]
+state_db_path = "${TMP}/state-a.db"

@@ -1,0 +1,13 @@
+{
+  "outcome": "accepted",
+  "diff": {
+    "dirs_added": ["renamed"],
+    "dirs_removed": ["alpha"],
+    "dirs_modified": [],
+    "globals_changed": {
+      "log_level": false,
+      "log_format": false,
+      "cancellation_deadline_secs": false
+    }
+  }
+}

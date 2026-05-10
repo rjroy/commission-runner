@@ -18,7 +18,7 @@
 //! [`rusqlite::Connection`]; [`StateManager`] wraps them in its async lock.
 
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use chrono::{DateTime, SecondsFormat, Utc};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
@@ -168,39 +168,34 @@ pub struct ShowRow {
     pub state_updated_at: Option<DateTime<Utc>>,
 }
 
-// ---- stub config loader ------------------------------------------------
-
-// TODO(plan-4): replace with the global config validator. This stub reads
-// only `state_db_path` from a JSON file so subcommands can be exercised
-// against a real DB before plan 4 lands. See REQ-STATE-14.
-#[derive(serde::Deserialize)]
-struct StubConfig {
-    state_db_path: PathBuf,
-}
-
-/// Read a minimal JSON config file and extract `state_db_path`.
-///
-/// The shape is intentionally undocumented at user level; plan 4 ships the
-/// full TOML/validated config and replaces this loader. Callers must pass
-/// the absolute path the operator provided via `--config`.
-fn load_stub_config(path: &Path) -> Result<StubConfig, StateError> {
-    let bytes = std::fs::read(path).map_err(|e| StateError::ConfigLoad {
-        path: path.to_path_buf(),
-        message: format!("read failed: {e}"),
-    })?;
-    serde_json::from_slice::<StubConfig>(&bytes).map_err(|e| StateError::ConfigLoad {
-        path: path.to_path_buf(),
-        message: format!("JSON parse failed: {e}"),
-    })
-}
+// ---- config loader ----------------------------------------------------
 
 /// Resolve the `--config` arg into a manager. Centralized so both `run_state`
 /// and `run_db` agree on the precondition (config supplied → loaded → manager
 /// opened) before they branch on subcommand.
+///
+/// The loader goes through [`crate::config::load`], which runs the full
+/// parse + interpolation + validation pipeline. A `claude-sdk` backend is
+/// not required for these subcommands (the CLI never instantiates a backend
+/// from the config), so we use the empty registry returned by
+/// [`crate::backend::registry::default_with_backends`]. Configs that
+/// register a `[[intent_dirs]]` block whose `backend = "claude-sdk"` will
+/// fail validation here; that's acceptable for the v1 CLI surface — plan 6
+/// populates the registry, at which point CLI dispatch picks up the new
+/// selectors automatically.
+///
+/// Multi-line `Display` from [`crate::config::ConfigError`] feeds the
+/// `message` field of [`StateError::ConfigLoad`]. Operators reading the
+/// CLI's stderr see one or more lines describing the validation failure
+/// instead of the previous one-liner.
 fn open_manager_from_config(config_path: Option<&Path>) -> Result<StateManager, StateError> {
     let path = config_path.ok_or(StateError::ConfigPathRequired)?;
-    let cfg = load_stub_config(path)?;
-    StateManager::open(&cfg.state_db_path)
+    let registry = crate::backend::registry::default_with_backends();
+    let cfg = crate::config::load(path, &registry).map_err(|e| StateError::ConfigLoad {
+        path: path.to_path_buf(),
+        message: format!("{e}"),
+    })?;
+    StateManager::open(&cfg.globals.state_db_path)
 }
 
 // ---- dispatch ----------------------------------------------------------
@@ -802,6 +797,8 @@ const _: fn(&Connection) -> Result<u32, schema::MigrationError> = schema::curren
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
+
     use crate::backend::{BackendError, BackendErrorCode};
     use crate::state::state_table::TerminalState as TS;
     use chrono::TimeZone;
@@ -816,15 +813,19 @@ mod tests {
     }
 
     /// Build a config file pointing at a tempfile DB path. Returns the
-    /// `TempDir` keeper, the JSON config path, and the DB path.
+    /// `TempDir` keeper, the TOML config path, and the DB path.
+    ///
+    /// Plan 4 swapped the JSON stub loader for the full TOML config validator;
+    /// fixtures here moved to TOML accordingly.
     fn fixture_config() -> (TempDir, PathBuf, PathBuf) {
         let dir = tempfile::tempdir().expect("tempdir");
         let db_path = dir.path().join("state.sqlite");
-        let cfg_path = dir.path().join("config.json");
-        let payload = serde_json::json!({
-            "state_db_path": db_path.to_string_lossy(),
-        });
-        std::fs::write(&cfg_path, serde_json::to_vec(&payload).unwrap()).expect("write config");
+        let cfg_path = dir.path().join("config.toml");
+        let body = format!(
+            "schema_version = 1\n[globals]\nstate_db_path = \"{}\"\n",
+            db_path.display(),
+        );
+        std::fs::write(&cfg_path, body).expect("write config");
         (dir, cfg_path, db_path)
     }
 
@@ -1489,13 +1490,21 @@ mod tests {
     // The following tests close real-gap branches that the per-phase tests
     // didn't reach. Each is paired with the specific line set it covers.
 
-    // Covers load_stub_config's JSON-parse-failure branch (line 191-194). The
-    // existing `unreadable_config` test only covers the read-failure branch.
+    // Covers the parse-failure path on the new TOML loader. The plan 4 swap
+    // replaced the JSON stub with `crate::config::load`; the previous
+    // assertion on a "JSON parse failed" prefix is no longer applicable.
+    // We assert on a structural property of the new error path: the
+    // `ConfigLoad` variant fires AND the `message` mentions either the
+    // missing `schema_version` (the first thing the TOML loader checks) or
+    // a generic "config error" prefix (the new `Display` output).
     #[tokio::test]
-    async fn run_state_with_malformed_config_json_returns_config_load_error() {
+    async fn run_state_with_malformed_config_toml_returns_config_load_error() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let cfg = dir.path().join("bad.json");
-        std::fs::write(&cfg, b"{ this is not valid JSON").expect("write bad config");
+        let cfg = dir.path().join("bad.toml");
+        // Garbage TOML: unclosed array-of-tables header. The parser surfaces
+        // this as `ConfigError::Toml`, which the loader flattens into the
+        // `ConfigLoad.message` string.
+        std::fs::write(&cfg, b"[[unterminated\nname = \"x\"\n").expect("write bad config");
         let mut buf = Vec::new();
         let err = run_state(
             StateCommand::List {
@@ -1509,11 +1518,18 @@ mod tests {
         .await
         .expect_err("must fail");
         match err {
-            StateError::ConfigLoad { ref message, .. } => {
+            StateError::ConfigLoad {
+                ref message,
+                ref path,
+            } => {
                 assert!(
-                    message.starts_with("JSON parse failed"),
-                    "expected JSON-parse message, got: {message}"
+                    message.contains("config error"),
+                    "expected config-error message from new TOML loader, got: {message}"
                 );
+                // Pin the operator-actionable signal: the path that failed
+                // to load is reported verbatim so the operator can find
+                // the file they need to fix.
+                assert_eq!(path, &cfg, "ConfigLoad.path must echo the input path");
             }
             other => panic!("expected ConfigLoad, got {other:?}"),
         }

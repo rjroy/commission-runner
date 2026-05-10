@@ -69,6 +69,25 @@ impl BackendEntry {
     pub const fn raw_schema(&self) -> &Value {
         &self.raw_schema
     }
+
+    /// Validate `config` against this entry's compiled schema WITHOUT invoking
+    /// the factory.
+    ///
+    /// Plan 4 phase 3 calls this directly while validating the global config
+    /// document so per-backend `backend_config` blocks are checked BEFORE the
+    /// runner ever asks the factory to materialize a backend instance
+    /// (REQ-CONFIG-8). [`Registry::build`] is the matching call that runs both
+    /// validation and the factory in sequence; use this method when only the
+    /// schema check is wanted.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SchemaValidationError`] when `config` does not satisfy the
+    /// entry's schema. The error carries every detected violation so the
+    /// caller can surface comprehensive diagnostics.
+    pub fn validate_config(&self, config: &Value) -> Result<(), SchemaValidationError> {
+        self.config_schema.validate(config)
+    }
 }
 
 /// Errors raised by registry operations.

@@ -1,0 +1,8 @@
+schema_version = 1
+
+[[intent_dirs]]
+name = "alpha"
+intent_dir = "${TMP}/intents-a"
+response_dir = "${TMP}/responses-a"
+backend = "fake"
+backend_config = { model = "haiku" }

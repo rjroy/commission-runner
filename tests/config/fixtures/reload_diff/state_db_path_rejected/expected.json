@@ -1,0 +1,4 @@
+{
+  "outcome": "rejected",
+  "rejection": { "code": "state_db_path_changed" }
+}

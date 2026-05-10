@@ -31,10 +31,18 @@ clap = { version = "4", features = ["derive"] }
 # CVE-2025-6965: rusqlite < 0.37.0 bundles SQLite < 3.50.2 (memory corruption on aggregate
 # terms exceeding column count). Do not relax this floor without bumping bundled SQLite.
 rusqlite = { version = "0.37", features = ["bundled", "chrono", "serde_json"] }
+toml = "0.8"
+serde_path_to_error = "0.1"
+# `notify` has had API churn across major versions; pin the major to a known-good
+# release (currently 8.x) and bump deliberately rather than accepting a wildcard.
+notify = "8"
 
 [dev-dependencies]
 tokio-test = "0.4"
 tempfile = "3"
+# Property-based testing for the env-interpolation state machine
+# (REQ-CONFIG-17). Pinned to the 1.x major; bump deliberately.
+proptest = "1"
 
 [features]
 test-fixtures = []

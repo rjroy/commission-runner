@@ -1,0 +1,15 @@
+{
+  "outcome": "accepted",
+  "diff": {
+    "dirs_added": [],
+    "dirs_removed": [],
+    "dirs_modified": [
+      { "name": "alpha", "kind": "rebuild" }
+    ],
+    "globals_changed": {
+      "log_level": false,
+      "log_format": false,
+      "cancellation_deadline_secs": false
+    }
+  }
+}

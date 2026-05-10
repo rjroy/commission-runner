@@ -17,6 +17,10 @@ pub enum Error {
     #[error("Backend error: {0}")]
     Backend(#[from] crate::backend::BackendError),
 
+    /// Global config load/validate/reload failure.
+    #[error("Config error: {0}")]
+    Config(#[from] crate::config::ConfigError),
+
     /// Response file generation/recovery failure.
     #[error("Response error: {0}")]
     Response(#[from] crate::response::ResponseError),
