@@ -129,6 +129,12 @@ impl fmt::Display for LogLevel {
 ///
 /// Per REQ-CONFIG-11 the default is `Text`. Same parsing contract as
 /// [`LogLevel`].
+///
+/// **v1 limitation**: hot-reload of this field is NOT supported. The format
+/// is locked at the first subscriber init and edits to `globals.log_format`
+/// in the live config take effect only on next service restart. The
+/// rationale and the `tracing-subscriber` 0.3 type-plumbing cost are recorded
+/// in `src/log.rs`.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum LogFormat {
     /// Human-readable text formatter (`tracing_subscriber::fmt::format::Full`).
@@ -192,7 +198,10 @@ pub struct ResolvedGlobals {
     pub state_db_path: PathBuf,
     /// Tracing log level.
     pub log_level: LogLevel,
-    /// Tracing log format.
+    /// Tracing log format. Hot-reload of this field is NOT supported in v1;
+    /// the format is locked at first init and edits take effect only on
+    /// next service restart. See [`LogFormat`] and `src/log.rs` for the
+    /// rationale.
     pub log_format: LogFormat,
     /// Soft cancellation deadline applied to backend runs, in seconds.
     /// Encoded as `NonZeroU32` so the "must be ≥ 1" invariant is enforced

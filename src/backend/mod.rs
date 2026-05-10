@@ -158,6 +158,28 @@ pub enum BackendErrorCode {
     Internal,
 }
 
+/// Convert a [`BackendErrorCode`] to its on-disk wire spelling.
+///
+/// The state DB stores `error_code` as the `snake_case` value derived from
+/// `BackendErrorCode`'s serde attribute. The runner's sweep path needs that
+/// spelling as a `&'static str` without paying serde's allocation overhead,
+/// so the mapping is reified here once and consumed by every call site that
+/// needs a stable wire string. The match is intentionally explicit: an
+/// audit reader can confirm in one place that the DB spelling matches the
+/// serde rename rule on [`BackendErrorCode`].
+impl From<BackendErrorCode> for &'static str {
+    fn from(code: BackendErrorCode) -> Self {
+        match code {
+            BackendErrorCode::Cancelled => "cancelled",
+            BackendErrorCode::Timeout => "timeout",
+            BackendErrorCode::Auth => "auth",
+            BackendErrorCode::Transport => "transport",
+            BackendErrorCode::Protocol => "protocol",
+            BackendErrorCode::Internal => "internal",
+        }
+    }
+}
+
 /// Structured failure returned by [`Backend::run`] on the `Err` arm.
 ///
 /// Deliberately not [`Deserialize`]: per REQ-BACKEND-9 the runner attributes
@@ -560,6 +582,36 @@ mod tests {
         assert_eq!(v["token_usage"]["input"], 1);
         assert_eq!(v["token_usage"]["output"], 2);
         assert_eq!(v["token_usage"]["total"], 3);
+    }
+
+    // 8b. BackendErrorCode -> &'static str mapping. The state DB stores the
+    // wire spelling; the From impl is the runner's path to that spelling.
+    // Match-exhaustive so adding a variant forces a corresponding test
+    // assertion (and a corresponding match arm in the From impl).
+    #[test]
+    fn backend_error_code_into_str_matches_state_storage() {
+        // Iterate every variant. The match here is the audit anchor: a
+        // future `BackendErrorCode::Foo` variant won't compile until both
+        // this test and the From impl are updated.
+        for code in [
+            BackendErrorCode::Cancelled,
+            BackendErrorCode::Timeout,
+            BackendErrorCode::Auth,
+            BackendErrorCode::Transport,
+            BackendErrorCode::Protocol,
+            BackendErrorCode::Internal,
+        ] {
+            let s: &'static str = code.into();
+            let expected = match code {
+                BackendErrorCode::Cancelled => "cancelled",
+                BackendErrorCode::Timeout => "timeout",
+                BackendErrorCode::Auth => "auth",
+                BackendErrorCode::Transport => "transport",
+                BackendErrorCode::Protocol => "protocol",
+                BackendErrorCode::Internal => "internal",
+            };
+            assert_eq!(s, expected, "wrong wire spelling for {code:?}");
+        }
     }
 
     // 9. BackendError serializes with snake_case codes. Deliberately

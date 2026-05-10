@@ -11,6 +11,7 @@ pub mod config;
 pub mod error;
 pub mod log;
 pub mod response;
+pub mod runner;
 pub mod state;
 
 pub use error::{Error, Result};

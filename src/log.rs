@@ -1,40 +1,70 @@
-//! Logging seam. Phase 1 ships a default INFO-level subscriber; plan 4 Phase 4
-//! adds [`init_from`] so the runner can install a config-driven subscriber
-//! once the global config has been loaded.
+//! Logging seam.
 //!
-//! Init outcome tracking: `tracing_subscriber`'s `set_global_default` returns
-//! an error on every call after the first. The bare `_ = ...try_init()`
-//! pattern conflates two different outcomes: "I'm the second call (expected,
-//! silent)" and "the first call genuinely failed to install (operator's
-//! `log_level` setting will silently never take effect)". A `Once` plus an
-//! `AtomicBool` lets us distinguish them: the first call records its outcome
-//! in the static; subsequent calls only warn when that recorded outcome is
-//! a failure.
+//! Plan-5 step 2 (REQ-CONFIG-22, REQ-RUNNER-25): the runner installs a
+//! tracing subscriber from the resolved global config, and the log level
+//! must take effect on hot-reload. We achieve that by wrapping the
+//! `EnvFilter` in a [`reload::Layer`] and stashing the [`reload::Handle`]
+//! in a static `OnceLock` so [`reload`] can swap directives later.
+//!
+//! ## Format reload is intentionally NOT supported
+//!
+//! Switching the formatter (text vs JSON) at runtime is awkward in
+//! `tracing-subscriber` 0.3 because the two formatter layers have
+//! different concrete types. The plan offered a dual-formatter trick
+//! (install both, gate each behind its own `LevelFilter::OFF` switch)
+//! but the type plumbing is meaningfully more complex than the value
+//! delivered for v1: operators flipping `log_format` on a live process is
+//! a rare event. We take the simpler approach: the format is locked at
+//! the FIRST [`init_from`] call and only the level is reloadable. A
+//! later iteration can revisit if operators ask for it. This limitation
+//! is documented on [`init_from`] for callers.
+//!
+//! ## Init outcome tracking
+//!
+//! `tracing_subscriber`'s `set_global_default` returns an error on every
+//! call after the first. The bare `_ = ...try_init()` pattern conflates
+//! "expected second call" with "first init genuinely failed". A `Once`
+//! plus an `AtomicBool` distinguish them: the first call records its
+//! outcome; subsequent callers consult the flag to decide whether their
+//! own `try_init` failure is normal or symptomatic.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Once;
+use std::sync::{Once, OnceLock};
 
 use tracing::Level;
 use tracing_subscriber::filter::LevelFilter;
+use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::reload;
+use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::EnvFilter;
 
 use crate::config::{LogFormat, LogLevel, ResolvedGlobals};
 
-/// Records whether the FIRST `try_init` attempt (whichever entry point
-/// reached `INIT_ONCE.call_once` first) failed. Subsequent callers consult
-/// this to decide whether their own `try_init` failure is the expected
-/// "second call" outcome or the symptom of a broken first init.
+/// Records whether the FIRST `try_init` attempt failed. Subsequent
+/// callers consult this to decide whether their own `try_init` failure
+/// is the expected "second call" outcome or the symptom of a broken
+/// first init.
 static INIT_ONCE: Once = Once::new();
 static INIT_FAILED: AtomicBool = AtomicBool::new(false);
+
+/// Reload handle for the active `EnvFilter`. Populated on the first
+/// successful [`init_from`]; consulted by [`reload`].
+static RELOAD_HANDLE: OnceLock<reload::Handle<EnvFilter, tracing_subscriber::Registry>> =
+    OnceLock::new();
 
 /// Install a default `tracing_subscriber::fmt` layer reading `RUST_LOG`,
 /// defaulting to INFO.
 ///
-/// Safe to call once at process startup. Subsequent calls are no-ops.
-/// If the first call fails to install the global default, this records the
-/// failure and emits a warning to stderr; later calls to [`init_from`] will
-/// see that record and warn that the operator's `log_level` will not take
-/// effect.
+/// Used by CLI subcommands (`state`, `db`) that need a subscriber early,
+/// before the global config has been parsed. The `serve` arm calls
+/// [`init_from`] instead so the operator's configured level/format
+/// applies. Calling both would race: whichever runs first wins, and the
+/// loser silently does nothing because `try_init` only succeeds once.
+/// `main.rs` is responsible for calling exactly one per arm.
+///
+/// Safe to call multiple times; subsequent calls are no-ops via
+/// [`Once`]. If the first call fails, the failure is recorded and
+/// surfaced when [`init_from`] runs later in the same process.
 pub fn init_default() {
     INIT_ONCE.call_once(|| {
         let filter = EnvFilter::try_from_default_env()
@@ -46,47 +76,94 @@ pub fn init_default() {
     });
 }
 
-/// Install a `tracing_subscriber` configured from the resolved global config
-/// (REQ-CONFIG-11).
+/// Install a `tracing_subscriber` configured from the resolved global
+/// config (REQ-CONFIG-11, REQ-RUNNER-25).
 ///
-/// Sets the env filter directive level from `globals.log_level` and switches
-/// between the text and JSON formatters based on `globals.log_format`.
+/// Sets the env filter directive level from `globals.log_level` and
+/// chooses the text or JSON formatter from `globals.log_format`. The
+/// filter is wrapped in a [`reload::Layer`] and the handle is stashed
+/// so [`reload`] can later swap the directive on hot-reload
+/// (REQ-CONFIG-22).
 ///
-/// In production this runs after [`init_default`], so the underlying
-/// `try_init` returns an "already installed" error — that outcome is
-/// expected and silent. The earlier-recorded `INIT_FAILED` flag tells us
-/// when the first call genuinely failed; in that case we emit a warning to
-/// stderr because the operator's chosen `log_level`/`log_format` will not
-/// take effect (the subscriber is not actually installed).
+/// **Format is locked at first call.** Subsequent [`reload`] calls only
+/// change the level. See the module docs for the rationale; flipping
+/// `log_format` on a live process requires a restart in v1.
 ///
-/// Plan 5 owns the call-site contract; this helper is safe to invoke at
-/// most once per process after [`init_default`].
+/// Safe to call once at process startup. Calling it twice is a no-op
+/// via [`INIT_ONCE`]: the second call's `try_init` would fail, and the
+/// reload handle would not be installed. `main.rs` is responsible for
+/// calling exactly one of [`init_default`] / [`init_from`] per process.
 pub fn init_from(globals: &ResolvedGlobals) {
-    if INIT_FAILED.load(Ordering::SeqCst) {
+    INIT_ONCE.call_once(|| {
+        let filter = build_filter(globals.log_level);
+        let (reload_layer, handle) = reload::Layer::new(filter);
+
+        let install_result = match globals.log_format {
+            LogFormat::Text => {
+                let fmt_layer = tracing_subscriber::fmt::layer().compact();
+                tracing_subscriber::registry()
+                    .with(reload_layer)
+                    .with(fmt_layer)
+                    .try_init()
+            }
+            LogFormat::Json => {
+                let fmt_layer = tracing_subscriber::fmt::layer().json();
+                tracing_subscriber::registry()
+                    .with(reload_layer)
+                    .with(fmt_layer)
+                    .try_init()
+            }
+        };
+
+        match install_result {
+            Ok(()) => {
+                // Stash the handle for reload. If another caller
+                // already populated it (shouldn't happen because we're
+                // inside `call_once`), just drop ours.
+                let _ = RELOAD_HANDLE.set(handle);
+            }
+            Err(err) => {
+                INIT_FAILED.store(true, Ordering::SeqCst);
+                eprintln!("warning: failed to install tracing subscriber from globals: {err}");
+            }
+        }
+    });
+}
+
+/// Apply a new log level from a hot-reloaded global config
+/// (REQ-CONFIG-22).
+///
+/// Looks up the reload handle stashed by [`init_from`] and swaps the
+/// [`EnvFilter`] directive. Format changes are NOT applied (see module
+/// docs).
+///
+/// If the handle is missing — meaning [`init_from`] never ran or its
+/// install attempt failed — emits a warning to stderr and returns.
+/// Calling `reload` after only [`init_default`] is a no-op with a
+/// warning, since `init_default` doesn't install the reload layer.
+pub fn reload(globals: &ResolvedGlobals) {
+    let Some(handle) = RELOAD_HANDLE.get() else {
         eprintln!(
-            "warning: tracing subscriber failed to install at init_default; \
-             init_from may not take effect"
+            "warning: log::reload called but no reload handle is installed; \
+             tracing config will not change (init_from never ran or failed)"
         );
+        return;
+    };
+    let new_filter = build_filter(globals.log_level);
+    if let Err(err) = handle.modify(|filter| *filter = new_filter) {
+        eprintln!("warning: log::reload failed to swap EnvFilter directive: {err}");
     }
-    let level: Level = match globals.log_level {
+}
+
+fn build_filter(level: LogLevel) -> EnvFilter {
+    let level: Level = match level {
         LogLevel::Error => Level::ERROR,
         LogLevel::Warn => Level::WARN,
         LogLevel::Info => Level::INFO,
         LogLevel::Debug => Level::DEBUG,
         LogLevel::Trace => Level::TRACE,
     };
-    let filter = EnvFilter::default().add_directive(level.into());
-    // The discard here is correct for the second call (expected). If
-    // init_default ran first and succeeded, this returns "already
-    // installed" — silent by design. If init_default itself failed, the
-    // warning above already fired.
-    let _ = match globals.log_format {
-        LogFormat::Text => tracing_subscriber::fmt().with_env_filter(filter).try_init(),
-        LogFormat::Json => tracing_subscriber::fmt()
-            .json()
-            .with_env_filter(filter)
-            .try_init(),
-    };
+    EnvFilter::default().add_directive(level.into())
 }
 
 #[cfg(test)]
@@ -104,30 +181,55 @@ mod tests {
         }
     }
 
+    /// Pin the `LogLevel` -> `EnvFilter` directive mapping. If someone
+    /// swaps an arm in `build_filter` (e.g. `LogLevel::Warn` -> `ERROR`),
+    /// this regression test fails. The format argument is irrelevant for
+    /// filter content; we pass `Text` arbitrarily.
     #[test]
-    fn init_from_does_not_panic_for_any_level_format_combo() {
-        // Every (LogLevel, LogFormat) pair runs without panicking. We can't
-        // assert the subscriber was installed (only one global default per
-        // process), but `init_from` swallows that error by design.
-        for level in [
-            LogLevel::Error,
-            LogLevel::Warn,
-            LogLevel::Info,
-            LogLevel::Debug,
-            LogLevel::Trace,
-        ] {
-            for format in [LogFormat::Text, LogFormat::Json] {
-                init_from(&globals(level, format));
-            }
+    fn build_filter_emits_directive_for_each_log_level() {
+        let cases = [
+            (LogLevel::Error, "error"),
+            (LogLevel::Warn, "warn"),
+            (LogLevel::Info, "info"),
+            (LogLevel::Debug, "debug"),
+            (LogLevel::Trace, "trace"),
+        ];
+        for (level, expected) in cases {
+            let g = globals(level, LogFormat::Text);
+            let rendered = build_filter(g.log_level).to_string();
+            assert!(
+                rendered.contains(expected),
+                "filter for {level:?} should contain {expected:?}, got {rendered:?}"
+            );
         }
     }
 
-    /// Pin the gate documented on `init_default`: calling it twice from the
-    /// same process must not panic. The `Once` guard makes the second call
-    /// a no-op rather than a duplicate `try_init` attempt.
+    /// `init_from` then `reload` with a different level must not panic.
+    /// We can't observe the actual filter level swap from a unit test
+    /// without invasive harness; the gate here is "no panic, no crash".
+    #[test]
+    fn init_from_then_reload_does_not_panic() {
+        init_from(&globals(LogLevel::Info, LogFormat::Text));
+        reload(&globals(LogLevel::Debug, LogFormat::Text));
+    }
+
+    /// Pin the gate documented on `init_default`: calling it twice
+    /// from the same process must not panic.
     #[test]
     fn init_default_called_twice_does_not_panic() {
         init_default();
         init_default();
+    }
+
+    /// `reload` without prior `init_from` returning silently (with a
+    /// stderr warning) is the documented contract. We verify by
+    /// calling reload and ensuring it doesn't panic; whether the
+    /// handle is present depends on which other test ran first under
+    /// `cargo test`'s shared-process model, so we can't assert on its
+    /// presence directly. The non-panic gate is the contract that
+    /// matters.
+    #[test]
+    fn reload_without_init_does_not_panic() {
+        reload(&globals(LogLevel::Warn, LogFormat::Text));
     }
 }

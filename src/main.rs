@@ -9,7 +9,10 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::Parser;
+use commission_runner::backend::registry::{self, Registry};
+use commission_runner::config;
 use commission_runner::log;
+use commission_runner::runner;
 use commission_runner::state::cli::{run_db, run_state, DbCommand, StateCommand};
 
 #[derive(Debug, Parser)]
@@ -49,29 +52,63 @@ enum TopCommand {
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    log::init_default();
     let cli = Cli::parse();
     let config = cli.config.as_deref();
     let mut stdout = std::io::stdout();
 
+    // Logging init is deferred per arm. The `Serve` arm (plan 5) will
+    // load the global config first and then call `log::init_from(&cfg.globals)`
+    // so the operator-configured level/format is authoritative from the
+    // very first event. The `State`/`Db` arms run `log::init_default()`
+    // because they print their own logs before any config has been
+    // parsed. Calling both would race because `try_init` only succeeds
+    // once per process; per-arm initialization keeps the contract tidy.
     match cli.command {
         TopCommand::Serve => {
-            eprintln!("commission-runner serve: not yet implemented (plan 5)");
-            ExitCode::from(2)
+            let config_path = match cli.config.as_deref() {
+                Some(p) => p.to_path_buf(),
+                None => {
+                    eprintln!("error: --config <PATH> is required for serve");
+                    return ExitCode::from(2);
+                }
+            };
+            let registry: Registry = registry::default_with_backends();
+            let cfg = match config::load(&config_path, &registry) {
+                Ok(c) => c,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return ExitCode::from(2);
+                }
+            };
+            log::init_from(&cfg.globals);
+            match runner::serve(config_path, cfg, registry).await {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    tracing::error!(error = %e, "runner.serve.failed");
+                    eprintln!("error: {e}");
+                    ExitCode::from(1)
+                }
+            }
         }
-        TopCommand::State { cmd } => match run_state(cmd, config, &mut stdout).await {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(e) => {
-                eprintln!("error: {e}");
-                ExitCode::from(1)
+        TopCommand::State { cmd } => {
+            log::init_default();
+            match run_state(cmd, config, &mut stdout).await {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    ExitCode::from(1)
+                }
             }
-        },
-        TopCommand::Db { cmd } => match run_db(cmd, config, &mut stdout).await {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(e) => {
-                eprintln!("error: {e}");
-                ExitCode::from(1)
+        }
+        TopCommand::Db { cmd } => {
+            log::init_default();
+            match run_db(cmd, config, &mut stdout).await {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    ExitCode::from(1)
+                }
             }
-        },
+        }
     }
 }

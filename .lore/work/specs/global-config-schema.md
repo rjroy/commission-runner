@@ -97,6 +97,10 @@ This spec defines the shape, validation rules, path resolution semantics, hot-re
   - `state_db_path` is immutable at runtime: a hot-reload that changes it is a fatal load error (the previous valid config remains; operator must restart).
 - REQ-CONFIG-22a: When a single reload contains both `[globals]` changes and per-dir changes that trigger a backend rebuild (REQ-CONFIG-21), the new global values are in effect by the time the new backend instance is constructed. The reload is logically atomic: parse, validate, then apply all changes against the new global values. There is no observable interleaving where a rebuilt backend sees the old globals.
 
+#### v1 implementation notes (non-normative)
+
+- `log_format` is locked at the first subscriber init and is NOT reloaded in v1. Edits to `globals.log_format` in the live config take effect only on next service restart. The cost of carrying two concrete formatter types through a `tracing-subscriber` 0.3 reload handle is meaningfully higher than the operator value of switching format on a live process; a later iteration can revisit if the limitation bites. `log_level` IS hot-reloadable per REQ-CONFIG-22. See `src/log.rs` for the type-plumbing detail.
+
 ### Error reporting
 
 - REQ-CONFIG-23: Load errors (initial load and hot-reload) produce a single structured diagnostic per problem with: severity, field path, message, and file/line where available. The service emits these to stderr at startup and to the log on hot-reload. Multiple problems are reported together when the parser can collect them; otherwise the first fatal error short-circuits.
