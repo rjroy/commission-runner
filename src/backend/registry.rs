@@ -1,9 +1,8 @@
 //! Backend registry: selector-string -> factory + JSON Schema + override-allowed list.
 //!
 //! Constructed once at service startup (REQ-BACKEND-12) and frozen thereafter.
-//! New selectors are added by their owning plan registering at startup; this module
-//! ships an empty [`default_with_backends`] that plan 6 will populate with the
-//! `claude-sdk` entry.
+//! New selectors are added by their owning plan registering at startup;
+//! [`default_with_backends`] now wires the `claude-sdk` entry (plan 6 phase 1).
 
 use std::collections::{HashMap, HashSet};
 
@@ -254,13 +253,18 @@ impl Default for Registry {
 
 /// Build the registry pre-populated with all in-tree backends.
 ///
-/// Plan 6 will register the `claude-sdk` backend here. For now this returns an
-/// empty registry and unit tests drive registration via [`Registry::register`]
-/// directly.
+/// Currently registers the `claude-sdk` backend (REQ-CLAUDE-1, REQ-BACKEND-12).
+///
+/// # Panics
+///
+/// Panics if the `claude-sdk` schema fails to compile or its selector is
+/// already registered. Both are build-time invariants of in-tree code, not
+/// runtime conditions; a failure here means the static schema or registration
+/// scaffold is broken.
 #[must_use]
 pub fn default_with_backends() -> Registry {
-    let r = Registry::new();
-    // TODO(plan-6): r.register("claude-sdk", claude_sdk::entry()).expect("register claude-sdk");
+    let mut r = Registry::new();
+    crate::backend::claude_sdk::register(&mut r).expect("register claude-sdk");
     r
 }
 
@@ -624,12 +628,13 @@ mod tests {
         }
     }
 
-    // 10. default_with_backends returns an empty registry today.
+    // 10. default_with_backends populates the in-tree backends. Currently
+    //     the only entry is `claude-sdk` (plan 6 phase 1).
     #[test]
-    fn default_with_backends_is_empty_today() {
+    fn default_with_backends_registers_claude_sdk() {
         let r = default_with_backends();
-        assert!(r.is_empty());
-        assert_eq!(r.len(), 0);
+        assert_eq!(r.len(), 1);
+        r.lookup("claude-sdk").expect("claude-sdk registered");
     }
 
     // 11. is_empty / len agree with insertions.

@@ -5,6 +5,7 @@
 //! write through. Concrete backends, the registry, and JSON-Schema validation
 //! are added by later phases of the foundation plan.
 
+pub mod claude_sdk;
 pub mod registry;
 pub mod schema;
 
