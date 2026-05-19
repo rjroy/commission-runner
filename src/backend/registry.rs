@@ -253,11 +253,11 @@ impl Default for Registry {
 
 /// Build the registry pre-populated with all in-tree backends.
 ///
-/// Currently registers the `claude-sdk` backend (REQ-CLAUDE-1, REQ-BACKEND-12).
+/// Registers `claude-sdk` (REQ-CLAUDE-1, REQ-BACKEND-12) and `pi-rpc`.
 ///
 /// # Panics
 ///
-/// Panics if the `claude-sdk` schema fails to compile or its selector is
+/// Panics if any in-tree backend's schema fails to compile or its selector is
 /// already registered. Both are build-time invariants of in-tree code, not
 /// runtime conditions; a failure here means the static schema or registration
 /// scaffold is broken.
@@ -265,6 +265,7 @@ impl Default for Registry {
 pub fn default_with_backends() -> Registry {
     let mut r = Registry::new();
     crate::backend::claude_sdk::register(&mut r).expect("register claude-sdk");
+    crate::backend::pi_rpc::register(&mut r).expect("register pi-rpc");
     r
 }
 
@@ -628,13 +629,13 @@ mod tests {
         }
     }
 
-    // 10. default_with_backends populates the in-tree backends. Currently
-    //     the only entry is `claude-sdk` (plan 6 phase 1).
+    // 10. default_with_backends populates all in-tree backends.
     #[test]
-    fn default_with_backends_registers_claude_sdk() {
+    fn default_with_backends_registers_all_backends() {
         let r = default_with_backends();
-        assert_eq!(r.len(), 1);
+        assert_eq!(r.len(), 2);
         r.lookup("claude-sdk").expect("claude-sdk registered");
+        r.lookup("pi-rpc").expect("pi-rpc registered");
     }
 
     // 11. is_empty / len agree with insertions.

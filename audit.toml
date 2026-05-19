@@ -1,0 +1,18 @@
+# cargo-audit configuration.
+#
+# Advisories listed here are acknowledged suppressions with documented rationale.
+# Each entry must name the advisory ID, the crate, and the reason it is safe to
+# suppress. Do not add entries without a clear rationale.
+
+[advisories]
+ignore = [
+    # RUSTSEC-2024-0436: `paste` 1.0.15 is marked unmaintained.
+    #
+    # `paste` is a transitive dependency of `claude-agent-sdk-rs = "=0.6.4"`,
+    # which is pinned exact under a supply-chain audit policy (Cargo.toml comment
+    # and `.lore/work/audits/claude-sdk-backend.md`). We cannot upgrade the SDK
+    # without a new supply-chain review, and `paste` itself is a stable proc-macro
+    # utility with no known vulnerabilities — "unmaintained" is the full extent of
+    # the advisory. Suppress until the SDK is bumped or a real CVE surfaces.
+    "RUSTSEC-2024-0436",
+]

@@ -1,7 +1,7 @@
 ---
 title: "Implementation plan: Pi RPC Backend"
 date: 2026-05-13
-status: draft
+status: executed
 tags: [plan, backend, pi, rpc, subprocess, rust]
 modules: [commission-runner]
 related:

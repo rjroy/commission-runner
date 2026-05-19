@@ -6,6 +6,7 @@
 //! are added by later phases of the foundation plan.
 
 pub mod claude_sdk;
+pub mod pi_rpc;
 pub mod registry;
 pub mod schema;
 
