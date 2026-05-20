@@ -1,167 +1,227 @@
 //! Run lifecycle for the `claude-sdk` backend (REQ-CLAUDE-10..14, REQ-CLAUDE-17).
 //!
-//! The SDK's [`claude_agent_sdk_rs::ClaudeClient`] is wrapped behind an internal
-//! [`ClaudeRunner`] trait so the lifecycle can be tested deterministically with
-//! a scriptable fake. The SDK's own `with_transport` seam is feature-gated
-//! (`testing`), and we don't want to take that gate into production builds.
+//! The `claude` CLI is spawned as a subprocess communicating over stdin/stdout
+//! in JSONL format. A [`ClaudeTransport`] trait abstracts the subprocess
+//! boundary so the lifecycle can be tested deterministically with a scriptable
+//! fake.
 //!
 //! # Hard-abort cleanup caveat (REQ-CLAUDE-14a)
 //!
 //! After hard-abort, an orphaned `claude` subprocess may remain. Operators
 //! observing such processes should reap them via OS tools.
 
-use std::path::Path;
+use std::ffi::OsString;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use chrono::Utc;
-use claude_agent_sdk_rs::{
-    ClaudeAgentOptions, ClaudeClient, Message, PermissionMode as SdkPermissionMode,
-    Result as SdkResult, SystemPrompt,
-};
 use futures::stream::BoxStream;
 use futures::StreamExt;
+use tokio::io::AsyncWriteExt;
 use tokio_util::sync::CancellationToken;
-use tracing::{debug, error, info, warn};
+use tracing::{debug, info, warn};
 
 use crate::backend::{
-    Backend, BackendError, BackendErrorCode, MessageRole, ResolvedIntent, RunSummary, TokenUsage,
-    Turn, TurnSink,
+    Backend, BackendError, BackendErrorCode, ResolvedIntent, RunSummary, TokenUsage, Turn, TurnSink,
 };
 
-use super::config::{ClaudeBackendConfig, PermissionMode as OurPermissionMode};
-use super::error::{classify, redact_secrets};
-use super::mapper::map_message;
+use super::config::ClaudeBackendConfig;
+use super::error::{classify, redact_secrets, ClaudeErrorKind};
+use super::mapper::{map_event, MapperOutput};
 use super::ClaudeBackend;
 
-/// Internal abstraction over [`ClaudeClient`].
+// ---------- Transport trait ------------------------------------------------
+
+/// Internal abstraction over the `claude` subprocess boundary.
 ///
-/// The lifecycle takes a `&mut dyn ClaudeRunner` so tests can substitute a
-/// scripted fake without compiling the SDK's `testing` feature into the
-/// production binary.
+/// The lifecycle takes a `&mut dyn ClaudeTransport` so tests can substitute a
+/// scriptable fake without spawning real processes.
+///
+/// `take_event_stream` returns an OWNED `'static` stream to prevent a
+/// mutable borrow of `self` lasting the entire event loop. The method MUST be
+/// called exactly once per run.
 #[async_trait]
-trait ClaudeRunner: Send + Sync {
-    async fn connect(&mut self) -> SdkResult<()>;
-    async fn query(&mut self, prompt: String) -> SdkResult<()>;
-    fn receive_response(&self) -> BoxStream<'_, SdkResult<Message>>;
-    async fn interrupt(&self) -> SdkResult<()>;
-    async fn disconnect(&mut self) -> SdkResult<()>;
+trait ClaudeTransport: Send {
+    fn take_event_stream(
+        &mut self,
+    ) -> BoxStream<'static, Result<serde_json::Value, std::io::Error>>;
+    /// Write the prompt text to stdin. Does NOT close stdin.
+    async fn send_prompt(&mut self, prompt: &str) -> Result<(), std::io::Error>;
+    /// Close stdin to signal EOF to the subprocess.
+    async fn close_stdin(&mut self);
+    /// Send SIGKILL (or platform equivalent) immediately. Last resort only.
+    async fn kill(&mut self);
+    /// Wait for the subprocess to exit. Returns `true` if it exited within
+    /// `timeout`, `false` if the timeout elapsed first.
+    async fn wait_exit(&mut self, timeout: Duration) -> bool;
 }
 
-/// Production implementation backed by [`ClaudeClient`].
-struct RealClaudeRunner {
-    client: ClaudeClient,
+// ---------- RealClaudeTransport -------------------------------------------
+
+/// Production transport backed by a live [`tokio::process::Child`].
+struct RealClaudeTransport {
+    child: tokio::process::Child,
+    stdin: Option<tokio::process::ChildStdin>,
+    event_stream: Option<BoxStream<'static, Result<serde_json::Value, std::io::Error>>>,
+    stderr_handle: Option<tokio::task::JoinHandle<Vec<u8>>>,
 }
 
-impl RealClaudeRunner {
-    fn new(opts: ClaudeAgentOptions) -> Self {
+impl RealClaudeTransport {
+    fn new(mut child: tokio::process::Child) -> Self {
+        use tokio::io::AsyncBufReadExt;
+
+        let stdout = child.stdout.take().expect("stdout must be piped");
+        let reader = tokio::io::BufReader::new(stdout);
+        let lines = reader.lines();
+        let event_stream: BoxStream<'static, Result<serde_json::Value, std::io::Error>> =
+            futures::stream::unfold(lines, |mut lines| async move {
+                match lines.next_line().await {
+                    Ok(Some(line)) if line.is_empty() => {
+                        // Empty lines between JSON objects are valid; emit Null
+                        // which the mapper maps to Ignored, keeping the stream alive.
+                        Some((Ok(serde_json::Value::Null), lines))
+                    }
+                    Ok(Some(line)) => {
+                        let item = serde_json::from_str(&line)
+                            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e));
+                        Some((item, lines))
+                    }
+                    Ok(None) => None,
+                    Err(e) => Some((Err(e), lines)),
+                }
+            })
+            .boxed();
+
+        // Collect stderr in a background task (capped at 1024 bytes).
+        let stderr_handle = child.stderr.take().map(|stderr| {
+            tokio::spawn(async move {
+                use tokio::io::AsyncReadExt;
+                let mut buf = Vec::new();
+                let mut reader = tokio::io::BufReader::new(stderr);
+                let mut tmp = [0u8; 256];
+                loop {
+                    match reader.read(&mut tmp).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            let remaining = 1024_usize.saturating_sub(buf.len());
+                            let take = n.min(remaining);
+                            buf.extend_from_slice(&tmp[..take]);
+                            if buf.len() >= 1024 {
+                                break;
+                            }
+                        }
+                    }
+                }
+                buf
+            })
+        });
+
+        let stdin = child.stdin.take();
         Self {
-            client: ClaudeClient::new(opts),
+            child,
+            stdin,
+            event_stream: Some(event_stream),
+            stderr_handle,
+        }
+    }
+
+    /// Attempt to read captured stderr for error augmentation.
+    async fn take_stderr(&mut self) -> Option<String> {
+        let handle = self.stderr_handle.take()?;
+        match tokio::time::timeout(Duration::from_millis(200), handle).await {
+            Ok(Ok(bytes)) if !bytes.is_empty() => {
+                Some(String::from_utf8_lossy(&bytes).into_owned())
+            }
+            _ => None,
         }
     }
 }
 
 #[async_trait]
-impl ClaudeRunner for RealClaudeRunner {
-    async fn connect(&mut self) -> SdkResult<()> {
-        self.client.connect().await
+impl ClaudeTransport for RealClaudeTransport {
+    fn take_event_stream(
+        &mut self,
+    ) -> BoxStream<'static, Result<serde_json::Value, std::io::Error>> {
+        self.event_stream
+            .take()
+            .expect("take_event_stream called once")
     }
 
-    async fn query(&mut self, prompt: String) -> SdkResult<()> {
-        self.client.query(prompt).await
+    async fn send_prompt(&mut self, prompt: &str) -> Result<(), std::io::Error> {
+        if let Some(stdin) = self.stdin.as_mut() {
+            stdin.write_all(prompt.as_bytes()).await?;
+            stdin.write_all(b"\n").await?;
+        }
+        Ok(())
     }
 
-    fn receive_response(&self) -> BoxStream<'_, SdkResult<Message>> {
-        self.client.receive_response()
+    async fn close_stdin(&mut self) {
+        drop(self.stdin.take());
     }
 
-    async fn interrupt(&self) -> SdkResult<()> {
-        self.client.interrupt().await
+    async fn kill(&mut self) {
+        self.child.kill().await.ok();
     }
 
-    async fn disconnect(&mut self) -> SdkResult<()> {
-        self.client.disconnect().await
+    async fn wait_exit(&mut self, timeout: Duration) -> bool {
+        tokio::time::timeout(timeout, self.child.wait())
+            .await
+            .is_ok()
     }
 }
 
-/// Outcome of [`drive_stream`] before the lifecycle stamps the final
-/// [`RunSummary`] / [`BackendError`].
-enum Outcome {
-    Success { token_usage: Option<TokenUsage> },
-    Cancelled,
-    Failed(BackendError),
-}
+// ---------- build_subprocess_args -----------------------------------------
 
-/// Compute elapsed milliseconds with the same clamp the rest of the crate uses.
+/// Build the argument list for the `claude` CLI subprocess.
 ///
-/// Lives here (and not in `error.rs`) because the run lifecycle is the primary
-/// caller and the clamp belongs near where wall-clock is read. `error.rs::classify`
-/// imports this through `super::runner::elapsed_ms` rather than carrying its
-/// own copy.
-pub(super) fn elapsed_ms(start: Instant) -> u64 {
-    let elapsed = start.elapsed().as_millis();
-    u64::try_from(elapsed.min(u128::from(u64::MAX))).unwrap_or(u64::MAX)
-}
-
-/// Translate our `snake_case` [`OurPermissionMode`] to the SDK's `camelCase`
-/// [`SdkPermissionMode`]. Variant NAMES match; only the wire serde format
-/// differs. Round-tripping through serde would force us to share a serde
-/// definition between the two crates, which we deliberately don't.
-const fn permission_mode_to_sdk(mode: OurPermissionMode) -> SdkPermissionMode {
-    match mode {
-        OurPermissionMode::Default => SdkPermissionMode::Default,
-        OurPermissionMode::AcceptEdits => SdkPermissionMode::AcceptEdits,
-        OurPermissionMode::Plan => SdkPermissionMode::Plan,
-        OurPermissionMode::BypassPermissions => SdkPermissionMode::BypassPermissions,
+/// Always present: `--print`, `--output-format stream-json`, `--verbose`,
+/// `--permission-mode <mode>`.
+///
+/// Conditionally present: `--system-prompt`, `--model`, `--allowed-tools`,
+/// `--max-turns` (when `Some`/non-empty in the resolved config).
+///
+/// MCP servers via `--mcp-config`: not yet supported. The caller returns
+/// `BackendError::Internal` before reaching this function if `mcp_servers` is
+/// set; this note is here so the gap is discoverable.
+/// TODO: lift to actual `--mcp-config` support in a follow-on plan.
+fn build_subprocess_args(resolved: &ClaudeBackendConfig) -> Vec<OsString> {
+    let mut args: Vec<OsString> = vec![
+        "--print".into(),
+        "--output-format".into(),
+        "stream-json".into(),
+        "--verbose".into(),
+        "--permission-mode".into(),
+        resolved.permission_mode.as_cli_flag().into(),
+    ];
+    if let Some(prompt) = &resolved.system_prompt {
+        args.push("--system-prompt".into());
+        args.push(prompt.into());
     }
-}
 
-/// Build the SDK options from our resolved typed config.
-///
-/// `factory_cli_path` is the binary the factory probed at construction time;
-/// the resolved config may carry an explicit `claude_cli_path` override (the
-/// override-allowed list does NOT include this field — it's a static, but the
-/// resolved config still carries it from the operator's `backend_config` block).
-///
-/// `mcp_servers`: the SDK's `McpServers` enum is not `Deserialize` (one variant
-/// holds an `Arc<dyn _>`), so we can't pass operator JSON through. Run-time
-/// rejection of `mcp_servers.is_some()` happens earlier (in `Backend::run`);
-/// by the time this function executes, we either have `None` or have already
-/// returned an error. The SDK option therefore stays at default.
-fn build_claude_agent_options(
-    resolved: &ClaudeBackendConfig,
-    factory_cli_path: &Path,
-) -> ClaudeAgentOptions {
-    // The SDK's `typed_builder`-generated builder produces a different concrete
-    // type after every chained setter, which means we can't rebind a `mut
-    // builder` variable across optional fields. The struct's fields are public,
-    // so we initialize via struct-update with explicit fields and let
-    // `Default::default()` cover the rest.
-    let cli_path = resolved
-        .claude_cli_path
-        .clone()
-        .unwrap_or_else(|| factory_cli_path.to_path_buf());
-
-    ClaudeAgentOptions {
-        cwd: Some(resolved.workspace_dir.clone()),
-        cli_path: Some(cli_path),
-        system_prompt: resolved.system_prompt.clone().map(SystemPrompt::from),
-        model: resolved.model.clone(),
-        max_turns: resolved.max_turns,
-        permission_mode: Some(permission_mode_to_sdk(resolved.permission_mode)),
-        allowed_tools: resolved.allowed_tools.clone().unwrap_or_default(),
-        ..Default::default()
+    if let Some(model) = &resolved.model {
+        args.push("--model".into());
+        args.push(model.into());
     }
+
+    if let Some(tools) = &resolved.allowed_tools {
+        if !tools.is_empty() {
+            args.push("--allowedTools".into());
+            args.push(tools.join(",").into());
+        }
+    }
+
+    if let Some(max_turns) = resolved.max_turns {
+        args.push("--max-turns".into());
+        args.push(max_turns.to_string().into());
+    }
+
+    args
 }
 
-/// Compute the cancellation grace window honoring the global ceiling.
-///
-/// `cancellation_grace_secs` from the resolved config wins when set, but is
-/// capped by the global deadline. When unset, default to the global minus a
-/// 1-second reserve so the runner's hard-abort window has room to fire after
-/// our `interrupt()` returns. Floor at 1s so degenerate global deadlines never
-/// produce a zero or negative grace.
-fn compute_grace(resolved: &ClaudeBackendConfig, global_deadline: Duration) -> Duration {
+// ---------- compute_grace --------------------------------------------------
+
+/// Compute the cooperative cancellation grace window.
+pub(super) fn compute_grace(resolved: &ClaudeBackendConfig, global_deadline: Duration) -> Duration {
     let one_second = Duration::from_secs(1);
     resolved.cancellation_grace_secs.map_or_else(
         || global_deadline.saturating_sub(one_second).max(one_second),
@@ -173,191 +233,152 @@ fn compute_grace(resolved: &ClaudeBackendConfig, global_deadline: Duration) -> D
     )
 }
 
-/// Drive the SDK's response stream, mapping messages and forwarding turns to
-/// the sink (REQ-CLAUDE-12). Watches the cancellation token between
-/// iterations: an in-flight `sink.send` is allowed to complete (it carries the
-/// most recent turn's backpressure), but no new SDK message is pulled after
-/// cancellation is observed (REQ-CLAUDE-14 step 1).
-async fn drive_stream<R: ClaudeRunner + ?Sized>(
-    runner: &R,
-    sink: &TurnSink,
-    cancel: &CancellationToken,
-    grace: Duration,
-    start: Instant,
-) -> Outcome {
-    let mut stream = runner.receive_response();
+// ---------- elapsed_ms -------------------------------------------------------
 
-    loop {
-        // Race the next message against cancellation so a parked `next()`
-        // (e.g. the SDK is waiting on the agent) does not block cancel
-        // observation. `biased` prefers cancellation when both are ready,
-        // matching REQ-CLAUDE-14 step 1: no new message pulled after the
-        // cancel token trips.
-        let next = tokio::select! {
-            biased;
-            () = cancel.cancelled() => {
-                drop(stream);
-                return cancel_path(runner, grace).await;
-            }
-            n = stream.next() => n,
-        };
-
-        let msg = match next {
-            None => return Outcome::Success { token_usage: None },
-            Some(Err(e)) => {
-                drop(stream);
-                let err = classify(&e, start);
-                log_classified_error(&err);
-                return Outcome::Failed(err);
-            }
-            Some(Ok(m)) => m,
-        };
-
-        if let Message::Result(r) = &msg {
-            let token_usage = extract_token_usage(r.usage.as_ref());
-            return Outcome::Success { token_usage };
-        }
-
-        for turn in map_message(&msg) {
-            let kind = turn_kind(&turn);
-            if let Err(_closed) = sink.send(turn, Utc::now()).await {
-                drop(stream);
-                let err = BackendError::new(
-                    BackendErrorCode::Protocol,
-                    redact_secrets("sink closed"),
-                    elapsed_ms(start),
-                    false,
-                );
-                log_classified_error(&err);
-                return Outcome::Failed(err);
-            }
-            debug!(target: "backend.claude_sdk", kind, "turn");
-        }
-    }
+/// Compute elapsed milliseconds, clamped to [`u64::MAX`].
+pub(super) fn elapsed_ms(start: Instant) -> u64 {
+    u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
-/// Cancellation tail (REQ-CLAUDE-14 step 2 only; steps 3-4 are handled by the
-/// caller's shared cleanup tail). `interrupt()` is `&self` on the trait, so
-/// the runner reference here is shared, not mutable.
-async fn cancel_path<R: ClaudeRunner + ?Sized>(runner: &R, grace: Duration) -> Outcome {
-    // REQ-CLAUDE-14 step 2: interrupt() is best-effort. We give the SDK up to
-    // `grace` to settle; whether the interrupt itself succeeds or returns an
-    // error is informational only — the cancellation outcome is fixed.
-    let _ = tokio::time::timeout(grace, runner.interrupt()).await;
-    Outcome::Cancelled
-}
+// ---------- turn_kind_str --------------------------------------------------
 
-/// Token-usage extractor (REQ-CLAUDE-13). The SDK's `usage` is opaque JSON;
-/// REQ-BACKEND-8's all-or-nothing rule requires both `input_tokens` and
-/// `output_tokens` to be present — partial reporting collapses to `None`.
-fn extract_token_usage(usage: Option<&serde_json::Value>) -> Option<TokenUsage> {
-    let usage = usage?;
-    let input = usage
-        .get("input_tokens")
-        .and_then(serde_json::Value::as_u64)?;
-    let output = usage
-        .get("output_tokens")
-        .and_then(serde_json::Value::as_u64)?;
-    Some(TokenUsage {
-        input,
-        output,
-        total: input.saturating_add(output),
-    })
-}
-
-/// Emit the canonical `error!` line for a classified [`BackendError`].
-///
-/// Every lifecycle classification site (connect failure, query failure,
-/// mid-stream error, sink-closed) shares this exact log shape; centralizing it
-/// keeps the field names consistent for log scrapers.
-fn log_classified_error(err: &BackendError) {
-    error!(
-        target: "backend.claude_sdk",
-        code = ?err.code,
-        message = %err.message,
-        "classified error"
-    );
-}
-
-/// Stable wire-string for the turn kind (debug logs only).
-const fn turn_kind(turn: &Turn) -> &'static str {
+const fn turn_kind_str(turn: &Turn) -> &'static str {
     match turn {
-        Turn::Message {
-            role: MessageRole::Assistant,
-            ..
-        } => "message.assistant",
-        Turn::Message {
-            role: MessageRole::User,
-            ..
-        } => "message.user",
-        Turn::Message {
-            role: MessageRole::System,
-            ..
-        } => "message.system",
+        Turn::Message { .. } => "message",
         Turn::ToolCall { .. } => "tool_call",
         Turn::ToolResult { .. } => "tool_result",
     }
 }
 
-/// Lifecycle body shared by [`Backend::run`] and the test harness.
-async fn run_lifecycle<R: ClaudeRunner + ?Sized>(
-    runner: &mut R,
+// ---------- run_lifecycle --------------------------------------------------
+
+/// Core lifecycle: send the prompt, drive the JSONL event stream, forward turns.
+///
+/// `transport` is taken as a trait object so tests substitute a fake without
+/// touching the subprocess code path.
+#[allow(clippy::too_many_lines)]
+async fn run_lifecycle(
+    transport: &mut dyn ClaudeTransport,
     body: String,
     cancel: CancellationToken,
     sink: TurnSink,
     grace: Duration,
     start: Instant,
 ) -> Result<RunSummary, BackendError> {
-    if let Err(e) = runner.connect().await {
-        let err = classify(&e, start);
-        log_classified_error(&err);
-        drop(sink);
-        return Err(err);
+    // Send the prompt then close stdin so the CLI knows input is complete.
+    if let Err(e) = transport.send_prompt(&body).await {
+        transport.kill().await;
+        return Err(classify(
+            ClaudeErrorKind::StdinWriteFailed,
+            &redact_secrets(&e.to_string()),
+            start,
+        ));
     }
+    transport.close_stdin().await;
 
-    if let Err(e) = runner.query(body).await {
-        let err = classify(&e, start);
-        log_classified_error(&err);
-        drop(sink);
-        if let Err(disconnect_err) = runner.disconnect().await {
-            warn!(
-                target: "backend.claude_sdk",
-                error = %disconnect_err,
-                "disconnect after query failure: best-effort cleanup also failed"
-            );
+    let mut stream = transport.take_event_stream();
+    let mut turn_seq: u64 = 0;
+
+    let token_usage = 'event_loop: loop {
+        // biased: cancellation is checked before pulling the next event.
+        let result = tokio::select! {
+            biased;
+            () = cancel.cancelled() => {
+                drop(stream);
+                // Wait for the subprocess to exit within the grace window;
+                // hard-kill only if it doesn't.
+                if !transport.wait_exit(grace).await {
+                    transport.kill().await;
+                }
+                drop(sink);
+                return Err(BackendError::new(
+                    BackendErrorCode::Cancelled,
+                    "cancelled",
+                    elapsed_ms(start),
+                    false,
+                ));
+            }
+            result = stream.next() => result,
+        };
+
+        match result {
+            None => {
+                // Stream closed before a `result` event.
+                drop(stream);
+                return Err(classify(
+                    ClaudeErrorKind::StdoutClosedEarly,
+                    "subprocess exited before result event",
+                    start,
+                ));
+            }
+            Some(Err(io_err)) => {
+                let kind = if io_err.kind() == std::io::ErrorKind::InvalidData {
+                    ClaudeErrorKind::MalformedJson
+                } else {
+                    ClaudeErrorKind::StdoutClosedEarly
+                };
+                drop(stream);
+                return Err(classify(kind, &redact_secrets(&io_err.to_string()), start));
+            }
+            Some(Ok(event)) => {
+                match map_event(&event) {
+                    MapperOutput::Turns(turns) => {
+                        for turn in turns {
+                            debug!(turn_seq, kind = turn_kind_str(&turn), "emitting turn");
+                            turn_seq += 1;
+                            if sink.send(turn, Utc::now()).await.is_err() {
+                                drop(stream);
+                                return Err(classify(
+                                    ClaudeErrorKind::SinkClosed,
+                                    "sink closed",
+                                    start,
+                                ));
+                            }
+                        }
+                    }
+                    MapperOutput::ResultEnd {
+                        input_tokens,
+                        output_tokens,
+                    } => {
+                        let usage = match (input_tokens, output_tokens) {
+                            (Some(i), Some(o)) => Some(TokenUsage {
+                                input: i,
+                                output: o,
+                                total: i.saturating_add(o),
+                            }),
+                            _ => None,
+                        };
+                        drop(stream);
+                        break 'event_loop usage;
+                    }
+                    MapperOutput::ResultError { message } => {
+                        drop(stream);
+                        return Err(classify(
+                            ClaudeErrorKind::ResultError,
+                            &redact_secrets(&message),
+                            start,
+                        ));
+                    }
+                    MapperOutput::Ignored => {
+                        // Nothing to do; continue the loop.
+                    }
+                }
+            }
         }
-        return Err(err);
-    }
+    };
 
-    let outcome = drive_stream(runner, &sink, &cancel, grace, start).await;
-
-    // REQ-BACKEND-4a: close the sink before disconnecting so the runner
-    // observes channel close as the definitive end-of-turns signal.
     drop(sink);
-    // Spec REQ-CLAUDE-14 step 3 blesses best-effort disconnect on the
-    // cancellation path. The success/failure paths share the same disconnect
-    // call site here, but we still want a forensic trail when the cleanup
-    // itself misbehaves.
-    if let Err(disconnect_err) = runner.disconnect().await {
-        warn!(
-            target: "backend.claude_sdk",
-            error = %disconnect_err,
-            "disconnect after run: best-effort cleanup failed"
-        );
+
+    // Give the subprocess a few seconds to exit cleanly after result.
+    if !transport.wait_exit(Duration::from_secs(5)).await {
+        warn!(target: "backend.claude_sdk", "subprocess did not exit after result; killing");
+        transport.kill().await;
     }
 
-    let duration_ms = elapsed_ms(start);
-    match outcome {
-        Outcome::Success { token_usage } => Ok(RunSummary::new(token_usage, duration_ms)),
-        Outcome::Cancelled => Err(BackendError::new(
-            BackendErrorCode::Cancelled,
-            "cancelled",
-            duration_ms,
-            false,
-        )),
-        Outcome::Failed(err) => Err(err),
-    }
+    Ok(RunSummary::new(token_usage, elapsed_ms(start)))
 }
+
+// ---------- Backend impl ---------------------------------------------------
 
 #[async_trait]
 impl Backend for ClaudeBackend {
@@ -386,26 +407,78 @@ impl Backend for ClaudeBackend {
                 )
             })?;
 
-        // `mcp_servers` is currently not pluggable through this backend: the
-        // SDK's `McpServers` enum holds an `Arc<dyn SdkMcpServer>` in one
-        // variant, which prevents `Deserialize` and therefore prevents us from
-        // round-tripping operator JSON. Rather than silently ignore a setting
-        // operators expect to take effect, we reject the run.
+        // `mcp_servers` is not yet pluggable via `--mcp-config`.
+        // Rather than silently ignore the setting, reject the run.
+        // TODO: lift to actual `--mcp-config` support in a follow-on plan.
         if resolved.mcp_servers.is_some() {
             return Err(BackendError::new(
                 BackendErrorCode::Internal,
-                "mcp_servers is configured but not currently supported by the claude-sdk backend; remove this field or upgrade the SDK to one that exposes Deserialize on McpServers",
+                "mcp_servers is configured but not currently supported by the claude-sdk backend; \
+                 remove this field or wait for a plan that adds --mcp-config support",
                 elapsed_ms(start),
                 false,
             ));
         }
 
-        let opts = build_claude_agent_options(&resolved, &self.cli_path);
-        let grace = compute_grace(&resolved, intent.cancellation_deadline);
-        let mut runner = RealClaudeRunner::new(opts);
+        let cli_path = resolved
+            .claude_cli_path
+            .clone()
+            .unwrap_or_else(|| self.cli_path.clone());
 
-        let result =
-            run_lifecycle(&mut runner, intent.body.clone(), cancel, sink, grace, start).await;
+        let args = build_subprocess_args(&resolved);
+        let grace = compute_grace(&resolved, intent.cancellation_deadline);
+
+        let child = tokio::process::Command::new(&cli_path)
+            .args(&args)
+            .current_dir(&resolved.workspace_dir)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .map_err(|e| {
+                classify(
+                    ClaudeErrorKind::SpawnFailed,
+                    &redact_secrets(&format!(
+                        "failed to spawn claude CLI {}: {e}",
+                        cli_path.display()
+                    )),
+                    start,
+                )
+            })?;
+
+        let mut transport = RealClaudeTransport::new(child);
+
+        let result = run_lifecycle(
+            &mut transport,
+            intent.body.clone(),
+            cancel,
+            sink,
+            grace,
+            start,
+        )
+        .await;
+
+        // Augment transport errors with stderr for diagnostics.
+        let stderr_augment = if let Err(ref e) = result {
+            if e.code == BackendErrorCode::Transport {
+                transport.take_stderr().await.map(|text| {
+                    (
+                        e.code,
+                        format!("{} (stderr: {})", e.message, text.trim()),
+                        e.duration_ms,
+                        e.retryable,
+                    )
+                })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let result = match stderr_augment {
+            Some((code, msg, dur, retry)) => Err(BackendError::new(code, msg, dur, retry)),
+            None => result,
+        };
 
         let duration_ms = match &result {
             Ok(s) => s.duration_ms,
@@ -431,6 +504,8 @@ impl Backend for ClaudeBackend {
     }
 }
 
+// ---------- Tests ----------------------------------------------------------
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -438,40 +513,39 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::{Arc, Mutex};
 
-    use claude_agent_sdk_rs::types::messages::{
-        AssistantMessage, AssistantMessageInner, ResultMessage, TextBlock,
-    };
-    use claude_agent_sdk_rs::{ClaudeError, ContentBlock};
+    use async_stream::stream;
+    use futures::StreamExt;
     use serde_json::{json, Value};
     use tempfile::tempdir;
     use tokio::sync::Notify;
 
+    use crate::backend::claude_sdk::PermissionMode;
     use crate::backend::{StampedTurn, TokenUsage};
 
-    /// Scriptable [`ClaudeRunner`] for unit tests.
-    struct FakeClaudeRunner {
-        connect_count: Arc<Mutex<u32>>,
-        query_count: Arc<Mutex<u32>>,
-        interrupt_count: Arc<Mutex<u32>>,
-        disconnect_count: Arc<Mutex<u32>>,
-        last_query_prompt: Arc<Mutex<Option<String>>>,
-        scripted: Arc<Mutex<Vec<SdkResult<Message>>>>,
-        // Optional pre-cancellation pause: the stream pulls items, then awaits
-        // this notify before yielding more. Tests trigger the cancellation
-        // token, then call `notify_one` to release the pause.
+    // --- FakeClaudeTransport -----------------------------------------------
+
+    /// Scriptable [`ClaudeTransport`] for unit tests.
+    struct FakeClaudeTransport {
+        last_prompt: Arc<Mutex<Option<String>>>,
+        scripted: Arc<Mutex<Vec<Result<Value, std::io::Error>>>>,
+        stdin_closed_count: Arc<Mutex<u32>>,
+        kill_count: Arc<Mutex<u32>>,
+        wait_exit_returns: bool,
+        /// When `Some(n)`, the stream pauses after emitting `n` items and waits
+        /// on `pause_gate` before continuing. Tests fire the cancel token, then
+        /// call `pause_gate.notify_one()` to release.
         pause_after: Option<usize>,
         pause_gate: Arc<Notify>,
     }
 
-    impl FakeClaudeRunner {
-        fn new(scripted: Vec<SdkResult<Message>>) -> Self {
+    impl FakeClaudeTransport {
+        fn new(scripted: Vec<Result<Value, std::io::Error>>) -> Self {
             Self {
-                connect_count: Arc::new(Mutex::new(0)),
-                query_count: Arc::new(Mutex::new(0)),
-                interrupt_count: Arc::new(Mutex::new(0)),
-                disconnect_count: Arc::new(Mutex::new(0)),
-                last_query_prompt: Arc::new(Mutex::new(None)),
+                last_prompt: Arc::new(Mutex::new(None)),
                 scripted: Arc::new(Mutex::new(scripted)),
+                stdin_closed_count: Arc::new(Mutex::new(0)),
+                kill_count: Arc::new(Mutex::new(0)),
+                wait_exit_returns: true,
                 pause_after: None,
                 pause_gate: Arc::new(Notify::new()),
             }
@@ -481,32 +555,24 @@ mod tests {
             self.pause_after = Some(n);
             self
         }
+
+        fn with_wait_exit_returns(mut self, v: bool) -> Self {
+            self.wait_exit_returns = v;
+            self
+        }
     }
 
     #[async_trait]
-    impl ClaudeRunner for FakeClaudeRunner {
-        async fn connect(&mut self) -> SdkResult<()> {
-            *self.connect_count.lock().expect("lock") += 1;
-            Ok(())
-        }
-
-        async fn query(&mut self, prompt: String) -> SdkResult<()> {
-            *self.query_count.lock().expect("lock") += 1;
-            *self.last_query_prompt.lock().expect("lock") = Some(prompt);
-            Ok(())
-        }
-
-        fn receive_response(&self) -> BoxStream<'_, SdkResult<Message>> {
+    impl ClaudeTransport for FakeClaudeTransport {
+        fn take_event_stream(&mut self) -> BoxStream<'static, Result<Value, std::io::Error>> {
             let scripted = Arc::clone(&self.scripted);
             let pause_after = self.pause_after;
             let pause_gate = Arc::clone(&self.pause_gate);
-
-            let s = async_stream::stream! {
+            let s = stream! {
                 let mut emitted = 0usize;
                 loop {
                     if let Some(pause) = pause_after {
                         if emitted == pause {
-                            // Park here forever unless the test releases us.
                             pause_gate.notified().await;
                         }
                     }
@@ -527,31 +593,83 @@ mod tests {
                     }
                 }
             };
-            Box::pin(s)
+            s.boxed()
         }
 
-        async fn interrupt(&self) -> SdkResult<()> {
-            *self.interrupt_count.lock().expect("lock") += 1;
+        async fn send_prompt(&mut self, prompt: &str) -> Result<(), std::io::Error> {
+            *self.last_prompt.lock().expect("lock") = Some(prompt.to_owned());
             Ok(())
         }
 
-        async fn disconnect(&mut self) -> SdkResult<()> {
-            *self.disconnect_count.lock().expect("lock") += 1;
-            Ok(())
+        async fn close_stdin(&mut self) {
+            *self.stdin_closed_count.lock().expect("lock") += 1;
+        }
+
+        async fn kill(&mut self) {
+            *self.kill_count.lock().expect("lock") += 1;
+        }
+
+        async fn wait_exit(&mut self, _timeout: Duration) -> bool {
+            self.wait_exit_returns
         }
     }
 
-    /// Build a `ClaudeBackendConfig` with every field at its default except
-    /// `workspace_dir`. Tests that care about a single field (`system_prompt`,
-    /// `cancellation_grace_secs`, ...) layer that on top via struct-update
-    /// rather than restating the full literal.
+    // --- helpers ----------------------------------------------------------
+
+    fn result_end(input: u64, output: u64) -> Value {
+        json!({
+            "type": "result",
+            "is_error": false,
+            "usage": {"input_tokens": input, "output_tokens": output}
+        })
+    }
+
+    fn result_end_no_usage() -> Value {
+        json!({"type": "result", "is_error": false})
+    }
+
+    fn result_err(msg: &str) -> Value {
+        json!({"type": "result", "is_error": true, "result": msg})
+    }
+
+    fn assistant_text(text: &str) -> Value {
+        json!({
+            "type": "assistant",
+            "message": {
+                "content": [{"type": "text", "text": text}]
+            }
+        })
+    }
+
+    fn assistant_tool_call(id: &str, name: &str, input: &Value) -> Value {
+        json!({
+            "type": "assistant",
+            "message": {
+                "content": [{"type": "tool_use", "id": id, "name": name, "input": input}]
+            }
+        })
+    }
+
+    fn user_tool_result(tool_use_id: &str, content: &Value, is_error: bool) -> Value {
+        json!({
+            "type": "user",
+            "message": {
+                "content": [{"type": "tool_result", "tool_use_id": tool_use_id, "content": content, "is_error": is_error}]
+            }
+        })
+    }
+
+    fn sink_pair() -> (TurnSink, tokio::sync::mpsc::Receiver<StampedTurn>) {
+        TurnSink::new(TurnSink::DEFAULT_CAPACITY)
+    }
+
     fn cfg_with_workspace(workspace: PathBuf) -> ClaudeBackendConfig {
         ClaudeBackendConfig {
             workspace_dir: workspace,
             system_prompt: None,
             model: None,
             max_turns: None,
-            permission_mode: OurPermissionMode::Default,
+            permission_mode: PermissionMode::Default,
             allowed_tools: None,
             mcp_servers: None,
             claude_cli_path: None,
@@ -559,131 +677,36 @@ mod tests {
         }
     }
 
-    fn assistant_text(text: &str) -> Message {
-        Message::Assistant(AssistantMessage {
-            message: AssistantMessageInner {
-                content: vec![ContentBlock::Text(TextBlock { text: text.into() })],
-                model: None,
-                id: None,
-                stop_reason: None,
-                usage: None,
-                error: None,
-            },
-            parent_tool_use_id: None,
-            session_id: None,
-            uuid: None,
-        })
-    }
-
-    fn result_with_usage(usage: Option<Value>) -> Message {
-        Message::Result(ResultMessage {
-            subtype: "complete".into(),
-            duration_ms: 0,
-            duration_api_ms: 0,
-            is_error: false,
-            num_turns: 1,
-            session_id: "s".into(),
-            total_cost_usd: None,
-            usage,
-            result: None,
-            structured_output: None,
-        })
-    }
-
-    // --- build_claude_agent_options + override application -----------------
-
-    #[test]
-    fn options_carry_workspace_as_cwd_only() {
-        // REQ-CLAUDE-9: workspace_dir is the only filesystem path passed in.
-        let workspace = PathBuf::from("/tmp/some-workspace");
-        let cfg = cfg_with_workspace(workspace.clone());
-        let factory_cli = PathBuf::from("/usr/bin/claude");
-        let opts = build_claude_agent_options(&cfg, &factory_cli);
-        assert_eq!(opts.cwd.as_ref(), Some(&workspace));
-        assert_eq!(opts.cli_path.as_ref(), Some(&factory_cli));
-    }
-
-    #[test]
-    fn override_swaps_system_prompt_per_intent() {
-        // Build a "base" intent and an "override" intent — same workspace, the
-        // resolved_config is what the runner already merged from base + override.
-        let workspace = tempdir().expect("tempdir");
-        let factory_cli = PathBuf::from("/usr/bin/claude");
-
-        let prompt_check = |prompt: &str| {
-            let cfg = ClaudeBackendConfig {
-                system_prompt: Some(prompt.into()),
-                ..cfg_with_workspace(workspace.path().to_path_buf())
-            };
-            let opts = build_claude_agent_options(&cfg, &factory_cli);
-            match opts.system_prompt.as_ref().expect("system_prompt set") {
-                SystemPrompt::Text(s) => assert_eq!(s, prompt),
-                SystemPrompt::Preset(_) => panic!("expected text variant"),
-            }
-        };
-        prompt_check("BASE");
-        prompt_check("OVERRIDE");
-    }
-
-    // --- token usage extraction --------------------------------------------
-
-    #[test]
-    fn token_usage_both_present_returns_some() {
-        let usage = json!({"input_tokens": 10, "output_tokens": 5});
-        let extracted = extract_token_usage(Some(&usage));
-        assert_eq!(
-            extracted,
-            Some(TokenUsage {
-                input: 10,
-                output: 5,
-                total: 15
-            })
-        );
-    }
-
-    #[test]
-    fn token_usage_partial_returns_none() {
-        let usage = json!({"input_tokens": 10});
-        assert!(extract_token_usage(Some(&usage)).is_none());
-    }
-
-    #[test]
-    fn token_usage_null_returns_none() {
-        assert!(extract_token_usage(None).is_none());
-    }
-
-    // --- end-to-end lifecycle using the FakeClaudeRunner -------------------
-
-    fn intent(body: &str, resolved_config: Value) -> ResolvedIntent {
-        ResolvedIntent {
-            intent_id: 1,
-            dir_name: "test".into(),
-            body: body.into(),
-            frontmatter: json!({}),
-            resolved_config,
-            cancellation_deadline: Duration::from_secs(5),
-        }
-    }
+    // --- Normal message / prompt recording --------------------------------
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn lifecycle_returns_token_usage_from_result_message() {
-        let scripted = vec![Ok(result_with_usage(Some(json!({
-            "input_tokens": 4,
-            "output_tokens": 6
-        }))))];
-        let mut runner = FakeClaudeRunner::new(scripted);
-        let (sink, mut rx) = TurnSink::new(TurnSink::DEFAULT_CAPACITY);
+    async fn lifecycle_streams_turns_then_succeeds() {
+        let scripted = vec![Ok(assistant_text("hello")), Ok(result_end(4, 6))];
+        let mut transport = FakeClaudeTransport::new(scripted);
+        let prompt_ref = Arc::clone(&transport.last_prompt);
+        let close_ref = Arc::clone(&transport.stdin_closed_count);
+        let (sink, mut rx) = sink_pair();
         let cancel = CancellationToken::new();
+
+        let recv_task: tokio::task::JoinHandle<Vec<StampedTurn>> = tokio::spawn(async move {
+            let mut out = Vec::new();
+            while let Some(t) = rx.recv().await {
+                out.push(t);
+            }
+            out
+        });
+
         let summary = run_lifecycle(
-            &mut runner,
+            &mut transport,
             "hi".into(),
             cancel,
             sink,
-            Duration::from_secs(2),
+            Duration::from_secs(5),
             Instant::now(),
         )
         .await
-        .expect("success");
+        .expect("should succeed");
+
         assert_eq!(
             summary.token_usage,
             Some(TokenUsage {
@@ -692,40 +715,18 @@ mod tests {
                 total: 10
             })
         );
-        assert!(rx.recv().await.is_none(), "no turns expected");
-        assert_eq!(*runner.connect_count.lock().expect("lock"), 1);
-        assert_eq!(*runner.query_count.lock().expect("lock"), 1);
-        assert_eq!(*runner.disconnect_count.lock().expect("lock"), 1);
-    }
+        assert_eq!(
+            prompt_ref.lock().expect("lock").as_deref(),
+            Some("hi"),
+            "prompt must be recorded"
+        );
+        assert_eq!(
+            *close_ref.lock().expect("lock"),
+            1,
+            "close_stdin must be called once"
+        );
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn lifecycle_streams_turns_then_succeeds() {
-        let scripted = vec![Ok(assistant_text("hello")), Ok(result_with_usage(None))];
-        let mut runner = FakeClaudeRunner::new(scripted);
-        let (sink, mut rx) = TurnSink::new(TurnSink::DEFAULT_CAPACITY);
-        let cancel = CancellationToken::new();
-
-        let recv_task: tokio::task::JoinHandle<Vec<StampedTurn>> = tokio::spawn(async move {
-            let mut out = Vec::new();
-            while let Some(t) = rx.recv().await {
-                out.push(t);
-            }
-            out
-        });
-
-        let summary = run_lifecycle(
-            &mut runner,
-            "go".into(),
-            cancel,
-            sink,
-            Duration::from_secs(2),
-            Instant::now(),
-        )
-        .await
-        .expect("success");
-        assert!(summary.token_usage.is_none());
-
-        let turns = recv_task.await.expect("recv joins");
+        let turns = recv_task.await.expect("recv");
         assert_eq!(turns.len(), 1);
         match &turns[0].turn {
             Turn::Message { text, .. } => assert_eq!(text, "hello"),
@@ -733,21 +734,17 @@ mod tests {
         }
     }
 
+    // --- Block ordering (REQ-CLAUDE-12) ------------------------------------
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn lifecycle_mid_stream_transport_error_classifies_and_cleans_up() {
-        // One assistant turn, then a Transport error mid-stream. Asserts the
-        // end-to-end path: drive_stream observes Err(e), classify() maps to
-        // BackendErrorCode::Transport, the partial turn log carries exactly
-        // the one turn that landed before the error, and disconnect() ran as
-        // best-effort cleanup. (No auth signal in the message, so the auth
-        // override does not hijack the classification.)
+    async fn tool_call_round_trip_preserves_input() {
+        let args = json!({"path": "/tmp", "n": 3});
         let scripted = vec![
-            Ok(assistant_text("partial")),
-            Err(ClaudeError::Transport("pipe broken".into())),
+            Ok(assistant_tool_call("c1", "fs.read", &args)),
+            Ok(result_end(1, 2)),
         ];
-        let mut runner = FakeClaudeRunner::new(scripted);
-        let disconnect_count = Arc::clone(&runner.disconnect_count);
-        let (sink, mut rx) = TurnSink::new(TurnSink::DEFAULT_CAPACITY);
+        let mut transport = FakeClaudeTransport::new(scripted);
+        let (sink, mut rx) = sink_pair();
 
         let recv_task: tokio::task::JoinHandle<Vec<StampedTurn>> = tokio::spawn(async move {
             let mut out = Vec::new();
@@ -757,208 +754,121 @@ mod tests {
             out
         });
 
-        let err = run_lifecycle(
-            &mut runner,
-            "go".into(),
+        run_lifecycle(
+            &mut transport,
+            "prompt".into(),
             CancellationToken::new(),
             sink,
-            Duration::from_secs(2),
+            Duration::from_secs(5),
             Instant::now(),
         )
         .await
-        .expect_err("mid-stream transport error must surface");
+        .expect("should succeed");
 
-        assert_eq!(err.code, BackendErrorCode::Transport);
-
-        let turns = recv_task.await.expect("recv joins");
-        assert_eq!(
-            turns.len(),
-            1,
-            "exactly the one pre-error turn is observed: {turns:?}"
-        );
+        let turns = recv_task.await.expect("recv");
+        assert_eq!(turns.len(), 1);
         match &turns[0].turn {
-            Turn::Message { text, .. } => assert_eq!(text, "partial"),
-            other => panic!("expected Message, got {other:?}"),
+            Turn::ToolCall { arguments, .. } => assert_eq!(arguments, &args),
+            other => panic!("expected ToolCall, got {other:?}"),
         }
-
-        assert_eq!(
-            *disconnect_count.lock().expect("lock"),
-            1,
-            "best-effort cleanup ran"
-        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn lifecycle_cancellation_invokes_interrupt_and_returns_cancelled() {
-        // 3 assistant turns, then the script pauses indefinitely. The test
-        // trips the cancellation token after the turns flush; the lifecycle
-        // observes cancellation, calls interrupt(), and resolves Cancelled.
+    async fn tool_result_round_trip() {
+        let content = json!({"output": "file contents"});
         let scripted = vec![
-            Ok(assistant_text("a")),
-            Ok(assistant_text("b")),
-            Ok(assistant_text("c")),
-            Ok(result_with_usage(None)), // never reached
+            Ok(user_tool_result("c1", &content, false)),
+            Ok(result_end(1, 2)),
         ];
-        let mut runner = FakeClaudeRunner::new(scripted).with_pause_after(3);
-        let interrupt_count = Arc::clone(&runner.interrupt_count);
-        let disconnect_count = Arc::clone(&runner.disconnect_count);
-        let (sink, mut rx) = TurnSink::new(TurnSink::DEFAULT_CAPACITY);
-        let cancel = CancellationToken::new();
-        let cancel_clone = cancel.clone();
+        let mut transport = FakeClaudeTransport::new(scripted);
+        let (sink, mut rx) = sink_pair();
 
         let recv_task: tokio::task::JoinHandle<Vec<StampedTurn>> = tokio::spawn(async move {
             let mut out = Vec::new();
             while let Some(t) = rx.recv().await {
                 out.push(t);
-                if out.len() == 3 {
-                    cancel_clone.cancel();
-                }
             }
             out
         });
 
-        let err = run_lifecycle(
-            &mut runner,
-            "go".into(),
-            cancel,
-            sink,
-            Duration::from_secs(2),
-            Instant::now(),
-        )
-        .await
-        .expect_err("cancellation must error");
-
-        assert_eq!(err.code, BackendErrorCode::Cancelled);
-        let turns = recv_task.await.expect("recv joins");
-        assert_eq!(turns.len(), 3, "exactly 3 pre-cancel turns: {turns:?}");
-        assert_eq!(*interrupt_count.lock().expect("lock"), 1);
-        assert_eq!(*disconnect_count.lock().expect("lock"), 1);
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn lifecycle_sink_closed_returns_protocol_error() {
-        let scripted = vec![Ok(assistant_text("orphan")), Ok(result_with_usage(None))];
-        let mut runner = FakeClaudeRunner::new(scripted);
-        let (sink, rx) = TurnSink::new(TurnSink::DEFAULT_CAPACITY);
-        // Receiver dropped before the lifecycle runs.
-        drop(rx);
-
-        let err = run_lifecycle(
-            &mut runner,
-            "go".into(),
+        run_lifecycle(
+            &mut transport,
+            "prompt".into(),
             CancellationToken::new(),
             sink,
-            Duration::from_secs(2),
+            Duration::from_secs(5),
             Instant::now(),
         )
         .await
-        .expect_err("sink closed must error");
-        assert_eq!(err.code, BackendErrorCode::Protocol);
-        assert!(err.message.contains("sink closed"));
+        .expect("should succeed");
+
+        let turns = recv_task.await.expect("recv");
+        assert_eq!(turns.len(), 1);
+        match &turns[0].turn {
+            Turn::ToolResult {
+                call_id,
+                result,
+                is_error,
+            } => {
+                assert_eq!(call_id, "c1");
+                assert_eq!(result, &content);
+                assert!(!is_error);
+            }
+            other => panic!("expected ToolResult, got {other:?}"),
+        }
     }
 
-    // REQ-CLAUDE-8: workspace files persist across runs (no cleanup).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn workspace_marker_file_persists_through_run() {
-        let workspace = tempdir().expect("workspace tempdir");
-        let marker = workspace.path().join("marker.txt");
-        std::fs::write(&marker, b"survive").expect("write marker");
-        assert!(marker.exists(), "marker exists pre-run");
-
-        // Use the lifecycle path (no real backend) since the SDK's own probe
-        // would otherwise need a real `claude` CLI. The lifecycle takes the
-        // workspace path nowhere except into `build_claude_agent_options`,
-        // which is asserted separately. The point of THIS test is that the
-        // lifecycle does not delete or rewrite the workspace dir.
-        let scripted = vec![Ok(result_with_usage(None))];
-        let mut runner = FakeClaudeRunner::new(scripted);
-        let (sink, _rx) = TurnSink::new(TurnSink::DEFAULT_CAPACITY);
-        let _ = run_lifecycle(
-            &mut runner,
-            "noop".into(),
-            CancellationToken::new(),
-            sink,
-            Duration::from_secs(2),
-            Instant::now(),
-        )
-        .await
-        .expect("noop run succeeds");
-
-        assert!(marker.exists(), "marker must survive the run");
-    }
-
-    // Backend::run end-to-end: feed a ResolvedIntent with a resolved_config
-    // missing workspace_dir to confirm the deserialize error surfaces as
-    // Internal — same code path that bridges resolved_config -> typed config.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn run_returns_internal_when_resolved_config_is_invalid() {
-        // Build a backend without going through the factory: we just need a
-        // ClaudeBackend struct to drive the trait method.
-        let backend = ClaudeBackend {
-            config: cfg_with_workspace(PathBuf::from("/tmp")),
-            cli_path: PathBuf::from("/usr/bin/claude"),
-            cli_version: "test".into(),
-        };
-        let bad_intent = intent("hi", json!({})); // missing workspace_dir
-        let (sink, _rx) = TurnSink::new(TurnSink::DEFAULT_CAPACITY);
-        let err = backend
-            .run(&bad_intent, CancellationToken::new(), sink)
-            .await
-            .expect_err("missing workspace_dir must error");
-        assert_eq!(err.code, BackendErrorCode::Internal);
-        assert!(err.message.contains("resolved_config deserialize"));
-    }
-
-    // Backend::run end-to-end: mcp_servers configured -> Internal error,
-    // before the run lifecycle is reached. Replaces the previous "warn and
-    // proceed" behavior, which silently dropped the operator's setting.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn run_returns_internal_when_mcp_servers_is_configured() {
-        let workspace = tempdir().expect("workspace tempdir");
-        let backend = ClaudeBackend {
-            config: cfg_with_workspace(workspace.path().to_path_buf()),
-            cli_path: PathBuf::from("/usr/bin/claude"),
-            cli_version: "test".into(),
-        };
-        let resolved = json!({
-            "workspace_dir": workspace.path(),
-            "permission_mode": "default",
-            "mcp_servers": { "example": { "command": "example" } },
+    async fn block_ordering_text_tool_text() {
+        let event = json!({
+            "type": "assistant",
+            "message": {
+                "content": [
+                    {"type": "text", "text": "a"},
+                    {"type": "tool_use", "id": "c1", "name": "t", "input": {}},
+                    {"type": "text", "text": "b"}
+                ]
+            }
         });
-        let intent = intent("hi", resolved);
-        let (sink, _rx) = TurnSink::new(TurnSink::DEFAULT_CAPACITY);
-        let err = backend
-            .run(&intent, CancellationToken::new(), sink)
-            .await
-            .expect_err("mcp_servers configured must error");
-        assert_eq!(err.code, BackendErrorCode::Internal);
-        assert!(
-            err.message.contains("mcp_servers"),
-            "message names the field: {}",
-            err.message
-        );
-        assert!(
-            err.message.contains("not currently supported"),
-            "message explains the limitation: {}",
-            err.message
-        );
+        let scripted = vec![Ok(event), Ok(result_end(1, 2))];
+        let mut transport = FakeClaudeTransport::new(scripted);
+        let (sink, mut rx) = sink_pair();
+
+        let recv_task: tokio::task::JoinHandle<Vec<StampedTurn>> = tokio::spawn(async move {
+            let mut out = Vec::new();
+            while let Some(t) = rx.recv().await {
+                out.push(t);
+            }
+            out
+        });
+
+        run_lifecycle(
+            &mut transport,
+            "prompt".into(),
+            CancellationToken::new(),
+            sink,
+            Duration::from_secs(5),
+            Instant::now(),
+        )
+        .await
+        .expect("should succeed");
+
+        let turns = recv_task.await.expect("recv");
+        assert_eq!(turns.len(), 3);
+        assert!(matches!(&turns[0].turn, Turn::Message { .. }));
+        assert!(matches!(&turns[1].turn, Turn::ToolCall { .. }));
+        assert!(matches!(&turns[2].turn, Turn::Message { .. }));
     }
 
-    // The complement: mcp_servers unset means the run proceeds normally
-    // through the lifecycle. We wire up a fake runner via the lifecycle
-    // helper directly because Backend::run constructs a real ClaudeClient
-    // (which would shell out). The point is to prove the absence of
-    // mcp_servers is the common, working path.
+    // --- Token usage -------------------------------------------------------
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn lifecycle_succeeds_when_mcp_servers_is_none() {
-        let scripted = vec![Ok(result_with_usage(Some(json!({
-            "input_tokens": 1,
-            "output_tokens": 2
-        }))))];
-        let mut runner = FakeClaudeRunner::new(scripted);
-        let (sink, _rx) = TurnSink::new(TurnSink::DEFAULT_CAPACITY);
+    async fn lifecycle_returns_token_usage_from_result() {
+        let scripted = vec![Ok(result_end(4, 6))];
+        let mut transport = FakeClaudeTransport::new(scripted);
+        let (sink, _rx) = sink_pair();
         let summary = run_lifecycle(
-            &mut runner,
+            &mut transport,
             "hi".into(),
             CancellationToken::new(),
             sink,
@@ -966,18 +876,422 @@ mod tests {
             Instant::now(),
         )
         .await
-        .expect("None mcp_servers must allow normal completion");
+        .expect("should succeed");
+
         assert_eq!(
             summary.token_usage,
             Some(TokenUsage {
-                input: 1,
-                output: 2,
-                total: 3
+                input: 4,
+                output: 6,
+                total: 10
             })
         );
     }
 
-    // compute_grace boundary tests.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn lifecycle_returns_none_token_usage_when_absent() {
+        let scripted = vec![Ok(result_end_no_usage())];
+        let mut transport = FakeClaudeTransport::new(scripted);
+        let (sink, _rx) = sink_pair();
+        let summary = run_lifecycle(
+            &mut transport,
+            "hi".into(),
+            CancellationToken::new(),
+            sink,
+            Duration::from_secs(2),
+            Instant::now(),
+        )
+        .await
+        .expect("should succeed");
+        assert!(summary.token_usage.is_none());
+    }
+
+    // --- Override application (spec AI Validation) -------------------------
+
+    #[test]
+    fn build_subprocess_args_carries_system_prompt() {
+        let workspace = PathBuf::from("/tmp");
+        let cfg = ClaudeBackendConfig {
+            system_prompt: Some("OVERRIDE".into()),
+            ..cfg_with_workspace(workspace)
+        };
+        let args: Vec<String> = build_subprocess_args(&cfg)
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        let idx = args
+            .iter()
+            .position(|a| a == "--system-prompt")
+            .expect("--system-prompt");
+        assert_eq!(args[idx + 1], "OVERRIDE");
+    }
+
+    #[test]
+    fn build_subprocess_args_no_system_prompt_when_none() {
+        let cfg = cfg_with_workspace(PathBuf::from("/tmp"));
+        let has_system_prompt = build_subprocess_args(&cfg)
+            .iter()
+            .any(|a| a.to_string_lossy() == "--system-prompt");
+        assert!(!has_system_prompt);
+    }
+
+    #[test]
+    fn build_subprocess_args_mandatory_flags_always_present() {
+        let cfg = cfg_with_workspace(PathBuf::from("/tmp"));
+        let args: Vec<String> = build_subprocess_args(&cfg)
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(args.contains(&"--print".to_string()));
+        assert!(args.contains(&"stream-json".to_string()));
+        assert!(args.contains(&"--verbose".to_string()));
+        assert!(args.contains(&"--permission-mode".to_string()));
+        assert!(args.contains(&"default".to_string()));
+    }
+
+    #[test]
+    fn build_subprocess_args_permission_mode_bypass() {
+        let cfg = ClaudeBackendConfig {
+            permission_mode: PermissionMode::BypassPermissions,
+            ..cfg_with_workspace(PathBuf::from("/tmp"))
+        };
+        let args: Vec<String> = build_subprocess_args(&cfg)
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        let idx = args
+            .iter()
+            .position(|a| a == "--permission-mode")
+            .expect("flag");
+        assert_eq!(args[idx + 1], "bypassPermissions");
+    }
+
+    #[test]
+    fn build_subprocess_args_allowed_tools_joined() {
+        let cfg = ClaudeBackendConfig {
+            allowed_tools: Some(vec!["read_file".into(), "write_file".into()]),
+            ..cfg_with_workspace(PathBuf::from("/tmp"))
+        };
+        let args: Vec<String> = build_subprocess_args(&cfg)
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(args.iter().any(|a| a.contains("read_file,write_file")));
+    }
+
+    #[test]
+    fn build_subprocess_args_empty_tools_omitted() {
+        let cfg = ClaudeBackendConfig {
+            allowed_tools: Some(vec![]),
+            ..cfg_with_workspace(PathBuf::from("/tmp"))
+        };
+        let has_allowed_tools = build_subprocess_args(&cfg)
+            .iter()
+            .any(|a| a.to_string_lossy() == "--allowedTools");
+        assert!(!has_allowed_tools);
+    }
+
+    #[test]
+    fn build_subprocess_args_max_turns() {
+        let cfg = ClaudeBackendConfig {
+            max_turns: Some(5),
+            ..cfg_with_workspace(PathBuf::from("/tmp"))
+        };
+        let args: Vec<String> = build_subprocess_args(&cfg)
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        let idx = args
+            .iter()
+            .position(|a| a == "--max-turns")
+            .expect("--max-turns");
+        assert_eq!(args[idx + 1], "5");
+    }
+
+    // --- Cancellation (REQ-CLAUDE-14) --------------------------------------
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn lifecycle_cancelled_mid_stream() {
+        let scripted = vec![
+            Ok(assistant_text("partial")),
+            Ok(result_end(1, 1)), // never reached after cancel
+        ];
+        let mut transport = FakeClaudeTransport::new(scripted).with_pause_after(1);
+        let kill_ref = Arc::clone(&transport.kill_count);
+        let cancel = CancellationToken::new();
+        let cancel_clone = cancel.clone();
+        let pause_gate = Arc::clone(&transport.pause_gate);
+
+        let (sink, _rx) = sink_pair();
+
+        // Barrier so the spawned cancel task waits for us to be in the event loop.
+        let barrier = Arc::new(Notify::new());
+        let barrier2 = Arc::clone(&barrier);
+
+        tokio::spawn(async move {
+            barrier2.notified().await;
+            cancel_clone.cancel();
+            pause_gate.notify_one();
+        });
+
+        tokio::task::yield_now().await;
+        barrier.notify_one();
+
+        let err = run_lifecycle(
+            &mut transport,
+            "prompt".into(),
+            cancel,
+            sink,
+            Duration::from_secs(5),
+            Instant::now(),
+        )
+        .await
+        .expect_err("should return Cancelled");
+
+        assert_eq!(err.code, BackendErrorCode::Cancelled);
+        // kill should NOT have been called (wait_exit returned true).
+        assert_eq!(
+            *kill_ref.lock().expect("lock"),
+            0,
+            "kill must not be called when subprocess exits cleanly"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn lifecycle_cancelled_kill_when_grace_expires() {
+        let scripted = vec![Ok(assistant_text("partial")), Ok(result_end(1, 1))];
+        let mut transport = FakeClaudeTransport::new(scripted)
+            .with_pause_after(1)
+            .with_wait_exit_returns(false);
+        let kill_ref = Arc::clone(&transport.kill_count);
+        let cancel = CancellationToken::new();
+        let cancel_clone = cancel.clone();
+        let pause_gate = Arc::clone(&transport.pause_gate);
+
+        let (sink, _rx) = sink_pair();
+        let barrier = Arc::new(Notify::new());
+        let barrier2 = Arc::clone(&barrier);
+
+        tokio::spawn(async move {
+            barrier2.notified().await;
+            cancel_clone.cancel();
+            pause_gate.notify_one();
+        });
+
+        tokio::task::yield_now().await;
+        barrier.notify_one();
+
+        let err = run_lifecycle(
+            &mut transport,
+            "prompt".into(),
+            cancel,
+            sink,
+            Duration::from_millis(1),
+            Instant::now(),
+        )
+        .await
+        .expect_err("should return Cancelled");
+
+        assert_eq!(err.code, BackendErrorCode::Cancelled);
+        assert_eq!(
+            *kill_ref.lock().expect("lock"),
+            1,
+            "kill must be called when grace expires"
+        );
+    }
+
+    // --- Error cases -------------------------------------------------------
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stdout_closed_before_result_returns_transport() {
+        let mut transport = FakeClaudeTransport::new(vec![]);
+        let (sink, _rx) = sink_pair();
+
+        let err = run_lifecycle(
+            &mut transport,
+            "prompt".into(),
+            CancellationToken::new(),
+            sink,
+            Duration::from_secs(5),
+            Instant::now(),
+        )
+        .await
+        .expect_err("should fail");
+
+        assert_eq!(err.code, BackendErrorCode::Transport);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn malformed_json_returns_protocol() {
+        let bad = std::io::Error::new(std::io::ErrorKind::InvalidData, "json parse failure");
+        let mut transport = FakeClaudeTransport::new(vec![Err(bad)]);
+        let (sink, _rx) = sink_pair();
+
+        let err = run_lifecycle(
+            &mut transport,
+            "prompt".into(),
+            CancellationToken::new(),
+            sink,
+            Duration::from_secs(5),
+            Instant::now(),
+        )
+        .await
+        .expect_err("should fail");
+
+        assert_eq!(err.code, BackendErrorCode::Protocol);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn result_error_returns_internal() {
+        let scripted = vec![Ok(result_err("rate limit exceeded"))];
+        let mut transport = FakeClaudeTransport::new(scripted);
+        let (sink, _rx) = sink_pair();
+
+        let err = run_lifecycle(
+            &mut transport,
+            "prompt".into(),
+            CancellationToken::new(),
+            sink,
+            Duration::from_secs(5),
+            Instant::now(),
+        )
+        .await
+        .expect_err("should fail");
+
+        assert_eq!(err.code, BackendErrorCode::Internal);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn result_error_with_auth_signal_returns_auth() {
+        let scripted = vec![Ok(result_err("api key invalid"))];
+        let mut transport = FakeClaudeTransport::new(scripted);
+        let (sink, _rx) = sink_pair();
+
+        let err = run_lifecycle(
+            &mut transport,
+            "prompt".into(),
+            CancellationToken::new(),
+            sink,
+            Duration::from_secs(5),
+            Instant::now(),
+        )
+        .await
+        .expect_err("should fail");
+
+        assert_eq!(err.code, BackendErrorCode::Auth);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sink_closed_returns_protocol() {
+        let scripted = vec![Ok(assistant_text("hello")), Ok(result_end(1, 1))];
+        let mut transport = FakeClaudeTransport::new(scripted);
+        let (sink, rx) = sink_pair();
+        drop(rx); // close sink receiver before run
+
+        let err = run_lifecycle(
+            &mut transport,
+            "prompt".into(),
+            CancellationToken::new(),
+            sink,
+            Duration::from_secs(5),
+            Instant::now(),
+        )
+        .await
+        .expect_err("should fail");
+
+        assert_eq!(err.code, BackendErrorCode::Protocol);
+        assert!(err.message.contains("sink closed"));
+    }
+
+    // --- Secret redaction on error messages (REQ-CLAUDE-16) ---------------
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn result_error_message_is_redacted() {
+        let secret = "sk-ant-AAAAAAAAAAAAAAAAAAAAAAA";
+        let scripted = vec![Ok(result_err(&format!("token: {secret}")))];
+        let mut transport = FakeClaudeTransport::new(scripted);
+        let (sink, _rx) = sink_pair();
+
+        let err = run_lifecycle(
+            &mut transport,
+            "prompt".into(),
+            CancellationToken::new(),
+            sink,
+            Duration::from_secs(5),
+            Instant::now(),
+        )
+        .await
+        .expect_err("should fail");
+
+        assert!(
+            !err.message.contains(secret),
+            "secret must not appear in error message: {}",
+            err.message
+        );
+    }
+
+    // --- Backend::run end-to-end ------------------------------------------
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn run_returns_internal_when_mcp_servers_is_configured() {
+        let workspace = tempdir().expect("tempdir");
+        let resolved_config = json!({
+            "workspace_dir": workspace.path().to_str().unwrap(),
+            "mcp_servers": {"type": "stdio"}
+        });
+        let backend = ClaudeBackend {
+            cli_path: PathBuf::from("/usr/bin/claude"),
+            cli_version: "1.0.0".into(),
+        };
+        let intent = crate::backend::ResolvedIntent {
+            intent_id: 1,
+            dir_name: "test".into(),
+            body: "hi".into(),
+            frontmatter: json!({}),
+            resolved_config,
+            cancellation_deadline: Duration::from_secs(10),
+        };
+        let (sink, _rx) = sink_pair();
+        let err = backend
+            .run(&intent, CancellationToken::new(), sink)
+            .await
+            .expect_err("mcp_servers configured must error");
+        assert_eq!(err.code, BackendErrorCode::Internal);
+        assert!(err.message.contains("mcp_servers"));
+        assert!(err.message.contains("not currently supported"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn run_returns_internal_when_resolved_config_is_invalid() {
+        let workspace = tempdir().expect("tempdir");
+        // Make an executable that doesn't exist (invalid path)
+        let cli = workspace.path().join("nonexistent_claude");
+        let backend = ClaudeBackend {
+            cli_path: cli.clone(),
+            cli_version: "1.0.0".into(),
+        };
+        let resolved_config = json!({
+            "workspace_dir": workspace.path().to_str().unwrap()
+        });
+        let intent = crate::backend::ResolvedIntent {
+            intent_id: 1,
+            dir_name: "test".into(),
+            body: "hi".into(),
+            frontmatter: json!({}),
+            resolved_config,
+            cancellation_deadline: Duration::from_secs(10),
+        };
+        let (sink, _rx) = sink_pair();
+        let err = backend
+            .run(&intent, CancellationToken::new(), sink)
+            .await
+            .expect_err("nonexistent CLI must error");
+        assert_eq!(err.code, BackendErrorCode::Internal);
+    }
+
+    // --- compute_grace tests -----------------------------------------------
+
     fn grace_cfg(grace_secs: Option<u32>) -> ClaudeBackendConfig {
         ClaudeBackendConfig {
             cancellation_grace_secs: grace_secs,
@@ -986,26 +1300,26 @@ mod tests {
     }
 
     #[test]
-    fn grace_uses_specified_when_within_global() {
-        let g = compute_grace(&grace_cfg(Some(3)), Duration::from_secs(10));
-        assert_eq!(g, Duration::from_secs(3));
-    }
-
-    #[test]
-    fn grace_capped_by_global_when_specified_too_large() {
-        let g = compute_grace(&grace_cfg(Some(60)), Duration::from_secs(10));
+    fn compute_grace_within_global() {
+        let g = compute_grace(&grace_cfg(Some(10)), Duration::from_mins(1));
         assert_eq!(g, Duration::from_secs(10));
     }
 
     #[test]
-    fn grace_default_is_global_minus_one_second() {
-        let g = compute_grace(&grace_cfg(None), Duration::from_secs(10));
-        assert_eq!(g, Duration::from_secs(9));
+    fn compute_grace_exceeds_global() {
+        let g = compute_grace(&grace_cfg(Some(100)), Duration::from_mins(1));
+        assert_eq!(g, Duration::from_mins(1));
     }
 
     #[test]
-    fn grace_floor_at_one_second() {
-        let g = compute_grace(&grace_cfg(None), Duration::from_millis(500));
+    fn compute_grace_default() {
+        let g = compute_grace(&grace_cfg(None), Duration::from_mins(1));
+        assert_eq!(g, Duration::from_secs(59));
+    }
+
+    #[test]
+    fn compute_grace_floor() {
+        let g = compute_grace(&grace_cfg(Some(0)), Duration::from_mins(1));
         assert_eq!(g, Duration::from_secs(1));
     }
 }

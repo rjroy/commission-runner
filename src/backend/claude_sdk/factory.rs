@@ -86,7 +86,6 @@ pub fn build(config: &Value) -> Result<Box<dyn Backend + Send + Sync>, BackendEr
     verify_workspace_writable(&config.workspace_dir)?;
 
     Ok(Box::new(ClaudeBackend {
-        config,
         cli_path,
         cli_version,
     }))
