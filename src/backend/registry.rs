@@ -575,6 +575,7 @@ mod tests {
             body: String::new(),
             frontmatter: json!({}),
             resolved_config: json!({"model": "opus"}),
+            workspace_dir: std::env::temp_dir().join("noop-test-workspace"),
             cancellation_deadline: Duration::from_secs(1),
         };
         let summary = backend

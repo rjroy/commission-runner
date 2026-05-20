@@ -193,7 +193,8 @@ mod tests {
 
     use std::panic::AssertUnwindSafe;
     use std::sync::Arc;
-    use std::time::Duration;
+    use std::path::PathBuf;
+use std::time::Duration;
 
     use tokio::time::timeout;
 
@@ -206,6 +207,7 @@ mod tests {
             body: "test body".into(),
             frontmatter: serde_json::Value::Null,
             resolved_config: serde_json::Value::Null,
+            workspace_dir: PathBuf::from("/tmp"),
             cancellation_deadline: Duration::from_secs(5),
         }
     }

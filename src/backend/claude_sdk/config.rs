@@ -16,19 +16,12 @@ use serde_json::{json, Value};
 
 /// Operator-supplied configuration for one `claude-sdk` backend instance.
 ///
-/// `workspace_dir` is the only required field (REQ-CLAUDE-6); every other field
-/// has a documented default. `deny_unknown_fields` mirrors the JSON Schema's
+/// Every field has a documented default. `deny_unknown_fields` mirrors the JSON Schema's
 /// `additionalProperties: false` so a typo at the typed-deserialize layer surfaces
 /// the same way as one caught earlier by the schema (REQ-CONFIG-6 spirit).
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ClaudeBackendConfig {
-    /// Working directory the agent operates against (REQ-CLAUDE-6).
-    ///
-    /// Mapped to the SDK's `cwd` option. The factory verifies it exists and is
-    /// writable; the runner does not clean it between intents (REQ-CLAUDE-8).
-    pub workspace_dir: PathBuf,
-
     /// System prompt forwarded to the agent. Override-allowed (REQ-CLAUDE-7).
     #[serde(default)]
     pub system_prompt: Option<String>,
@@ -122,13 +115,8 @@ pub fn schema() -> Value {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "type": "object",
         "additionalProperties": false,
-        "required": ["workspace_dir"],
+        "required": [],
         "properties": {
-            "workspace_dir": {
-                "type": "string",
-                "minLength": 1,
-                "description": "Working directory the agent operates against (REQ-CLAUDE-6)."
-            },
             "system_prompt": {
                 "type": ["string", "null"],
                 "description": "System prompt forwarded to the agent. Override-allowed."
@@ -175,7 +163,7 @@ mod tests {
     use crate::backend::compile;
 
     fn minimal_config() -> Value {
-        json!({ "workspace_dir": "/tmp" })
+        json!({})
     }
 
     // 1. Minimal config deserializes with all defaults populated (REQ-CLAUDE-6).
@@ -184,7 +172,6 @@ mod tests {
         let v = minimal_config();
         let cfg: ClaudeBackendConfig =
             serde_json::from_value(v).expect("minimal config deserializes");
-        assert_eq!(cfg.workspace_dir, PathBuf::from("/tmp"));
         assert!(cfg.system_prompt.is_none());
         assert!(cfg.model.is_none());
         assert!(cfg.max_turns.is_none());
@@ -199,7 +186,7 @@ mod tests {
     #[test]
     fn schema_rejects_max_turns_zero() {
         let compiled = compile(&schema()).expect("schema compiles");
-        let bad = json!({ "workspace_dir": "/tmp", "max_turns": 0 });
+        let bad = json!({ "max_turns": 0 });
         let err = compiled
             .validate(&bad)
             .expect_err("max_turns: 0 must fail minimum: 1");
@@ -214,7 +201,7 @@ mod tests {
     #[test]
     fn schema_rejects_unknown_field() {
         let compiled = compile(&schema()).expect("schema compiles");
-        let bad = json!({ "workspace_dir": "/tmp", "totally_made_up": true });
+        let bad = json!({ "totally_made_up": true });
         let err = compiled
             .validate(&bad)
             .expect_err("unknown field must fail additionalProperties: false");
@@ -234,7 +221,7 @@ mod tests {
             ("bypass_permissions", PermissionMode::BypassPermissions),
         ];
         for (wire, expected) in cases {
-            let v = json!({ "workspace_dir": "/tmp", "permission_mode": wire });
+            let v = json!({ "permission_mode": wire });
             let cfg: ClaudeBackendConfig =
                 serde_json::from_value(v).expect("permission_mode value deserializes");
             assert_eq!(cfg.permission_mode, expected, "wire={wire:?}");
@@ -245,7 +232,7 @@ mod tests {
     #[test]
     fn schema_rejects_camelcase_permission_mode() {
         let compiled = compile(&schema()).expect("schema compiles");
-        let bad = json!({ "workspace_dir": "/tmp", "permission_mode": "acceptEdits" });
+        let bad = json!({ "permission_mode": "acceptEdits" });
         let err = compiled
             .validate(&bad)
             .expect_err("camelCase permission_mode must fail enum");
@@ -266,17 +253,13 @@ mod tests {
             .expect("minimal config validates");
     }
 
-    // 6. Schema requires workspace_dir.
+    // 6. Empty object validates cleanly (no required fields).
     #[test]
-    fn schema_requires_workspace_dir() {
+    fn schema_accepts_empty_config() {
         let compiled = compile(&schema()).expect("schema compiles");
-        let err = compiled
+        compiled
             .validate(&json!({}))
-            .expect_err("missing workspace_dir must fail");
-        assert!(
-            !err.errors.is_empty(),
-            "expected at least one error for missing required field"
-        );
+            .expect("empty object must validate — no required fields");
     }
 
     // 8. as_cli_flag maps each variant to the CLI's expected string.

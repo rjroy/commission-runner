@@ -57,6 +57,9 @@ pub struct DispatchCtx<'a> {
     /// Response output directory (parent of every response file and sidecar
     /// produced for this dir).
     pub response_dir: PathBuf,
+    /// Working directory the backend agent operates against. Passed through
+    /// to every [`ResolvedIntent`] for this dir so the backend can set `cwd`.
+    pub workspace_dir: PathBuf,
     /// Backend instance reused across intents in this dir.
     pub backend: &'a dyn Backend,
     /// Backend selector string (`fake`, `claude-sdk`, ...). Stamped into
@@ -518,6 +521,7 @@ pub async fn run_one(ctx: &DispatchCtx<'_>, intent_id: u64) {
         body,
         frontmatter: frontmatter_json,
         resolved_config: override_outcome.resolved,
+        workspace_dir: ctx.workspace_dir.clone(),
         cancellation_deadline: Duration::from_secs(deadline_secs),
     };
 
@@ -1473,6 +1477,7 @@ mod tests {
             dir_name: "alpha".to_string(),
             intent_dir: env.intent_dir(),
             response_dir: env.response_dir(),
+            workspace_dir: env.intent_dir(),
             backend,
             backend_name: "fake".to_string(),
             backend_config: serde_json::json!({}),

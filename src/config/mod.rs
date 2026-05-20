@@ -252,6 +252,10 @@ pub struct ResolvedIntentDir {
     pub intent_dir: PathBuf,
     /// Response output directory (resolved against the config dir).
     pub response_dir: PathBuf,
+    /// Working directory the backend agent operates against (resolved against
+    /// the config dir). Passed as `cwd` to every subprocess spawned for this
+    /// entry; it is the authoritative working root for that agent run.
+    pub workspace_dir: PathBuf,
     /// Backend selector.
     pub backend: String,
     /// Backend-specific configuration block, post-interpolation.
@@ -279,6 +283,7 @@ impl fmt::Debug for ResolvedIntentDir {
             .field("name", &self.name)
             .field("intent_dir", &self.intent_dir)
             .field("response_dir", &self.response_dir)
+            .field("workspace_dir", &self.workspace_dir)
             .field("backend", &self.backend)
             .field(
                 "backend_config",
@@ -359,6 +364,7 @@ impl fmt::Debug for DirDebugView<'_> {
             )
             .field("intent_dir", &self.dir.intent_dir)
             .field("response_dir", &self.dir.response_dir)
+            .field("workspace_dir", &self.dir.workspace_dir)
             .field(
                 "backend",
                 &render_path(self.view, &format!("{prefix}.backend"), &self.dir.backend),
@@ -650,6 +656,12 @@ where
             lookup,
             &mut redacted,
         )?;
+        let workspace_dir = interp_string(
+            &dir.workspace_dir,
+            &format!("intent_dirs[{i}].workspace_dir"),
+            lookup,
+            &mut redacted,
+        )?;
         let backend = interp_string(
             &dir.backend,
             &format!("intent_dirs[{i}].backend"),
@@ -663,12 +675,13 @@ where
             &mut redacted,
         )?;
         intent_dirs.push(parse::RawIntentDir {
-            name,
-            intent_dir,
-            response_dir,
-            backend,
-            backend_config,
-        });
+                name,
+                intent_dir,
+                response_dir,
+                workspace_dir,
+                backend,
+                backend_config,
+            });
     }
 
     Ok(InterpolatedRaw {
@@ -814,6 +827,7 @@ fn build_intent_dirs(raw: &parse::RawConfig, config_dir: &Path) -> Vec<ResolvedI
             name: d.name.clone(),
             intent_dir: parse::resolve_relative(&d.intent_dir, config_dir),
             response_dir: parse::resolve_relative(&d.response_dir, config_dir),
+            workspace_dir: parse::resolve_relative(&d.workspace_dir, config_dir),
             backend: d.backend.clone(),
             backend_config: validate::toml_to_json(&d.backend_config),
         })
@@ -920,9 +934,10 @@ pub fn per_dir_summary_lines(cfg: &ResolvedConfig) -> Vec<String> {
                 view,
             );
             format!(
-                "dir {name}: intent_dir={i_path}, response_dir={r_path}, backend={backend}, backend_config={bc}",
+                "dir {name}: intent_dir={i_path}, response_dir={r_path}, workspace_dir={w_path}, backend={backend}, backend_config={bc}",
                 i_path = dir.intent_dir.display(),
                 r_path = dir.response_dir.display(),
+                w_path = dir.workspace_dir.display(),
                 bc = serde_json::to_string(&bc).unwrap_or_else(|err| {
                     // The serializer error names the JSON structure that
                     // failed (type, depth) — it does not contain
@@ -1042,10 +1057,12 @@ mod tests {
              name = \"alpha\"\n\
              intent_dir = \"{i}\"\n\
              response_dir = \"{r}\"\n\
+             workspace_dir = \"{w}\"\n\
              backend = \"fake\"\n\
              backend_config = {{ model = \"opus\", api_key = \"${{SECRET}}\" }}\n",
             i = intents.display(),
             r = responses.display(),
+            w = tmp.path().display(),
         );
         let path = write_config(tmp.path(), "config.toml", &doc);
 
@@ -1118,10 +1135,12 @@ mod tests {
              name = \"alpha\"\n\
              intent_dir = \"{i}\"\n\
              response_dir = \"{r}\"\n\
+             workspace_dir = \"{w}\"\n\
              backend = \"fake\"\n\
              backend_config = {{ model = \"opus\", api_key = \"${{SECRET}}\" }}\n",
             i = intents.display(),
             r = responses.display(),
+            w = tmp.path().display(),
         );
         let path = write_config(tmp.path(), "config.toml", &doc);
 
@@ -1221,6 +1240,7 @@ mod tests {
             name: "alpha-id".to_owned(),
             intent_dir: PathBuf::from("/i"),
             response_dir: PathBuf::from("/r"),
+            workspace_dir: PathBuf::from("/w"),
             backend: "fake-selector".to_owned(),
             backend_config: json!({"api_key": "should-be-redacted"}),
         };
@@ -1376,6 +1396,7 @@ mod tests {
                 name: "alpha".to_owned(),
                 intent_dir: PathBuf::from("/tmp/intents"),
                 response_dir: PathBuf::from("/tmp/responses"),
+                workspace_dir: PathBuf::from("/tmp/workspace"),
                 backend: "fake".to_owned(),
                 backend_config: json!({"model": "opus", "api_key": "hunter2"}),
             }],
@@ -1416,10 +1437,12 @@ mod tests {
              name = \"alpha\"\n\
              intent_dir = \"{i}\"\n\
              response_dir = \"{r}\"\n\
+             workspace_dir = \"{w}\"\n\
              backend = \"fake\"\n\
              backend_config = {{ model = \"opus\" }}\n",
             i = intents.display(),
             r = responses.display(),
+            w = tmp.path().display(),
         );
         let path = write_config(tmp.path(), "config.toml", &v1);
         let prior = load(&path, &registry_with("fake")).expect("v1 loads");
@@ -1479,16 +1502,19 @@ mod tests {
              name = \"dup\"\n\
              intent_dir = \"{i}\"\n\
              response_dir = \"{r}\"\n\
+             workspace_dir = \"{w}\"\n\
              backend = \"fake\"\n\
              backend_config = {{ model = \"opus\" }}\n\
              [[intent_dirs]]\n\
              name = \"dup\"\n\
              intent_dir = \"{i}\"\n\
              response_dir = \"{r}\"\n\
+             workspace_dir = \"{w}\"\n\
              backend = \"fake\"\n\
              backend_config = {{ model = \"opus\" }}\n",
             i = intents.display(),
             r = responses.display(),
+            w = tmp.path().display(),
         );
         let path = write_config(tmp.path(), "config.toml", &doc);
 
@@ -1552,24 +1578,28 @@ mod tests {
              name = \"a\"\n\
              intent_dir = \"{s}\"\n\
              response_dir = \"{r0}\"\n\
+             workspace_dir = \"{w}\"\n\
              backend = \"fake\"\n\
              backend_config = {{ model = \"opus\" }}\n\
              [[intent_dirs]]\n\
              name = \"a\"\n\
              intent_dir = \"{s}\"\n\
              response_dir = \"{r1}\"\n\
+             workspace_dir = \"{w}\"\n\
              backend = \"fake\"\n\
              backend_config = {{ model = \"opus\" }}\n\
              [[intent_dirs]]\n\
              name = \"b\"\n\
              intent_dir = \"{s}\"\n\
              response_dir = \"{r2}\"\n\
+             workspace_dir = \"{w}\"\n\
              backend = \"missing\"\n\
              backend_config = {{ model = \"opus\" }}\n",
             s = shared.display(),
             r0 = r0.display(),
             r1 = r1.display(),
             r2 = r2.display(),
+            w = tmp.path().display(),
         );
         let path = write_config(tmp.path(), "config.toml", &doc);
 

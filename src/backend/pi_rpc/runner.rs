@@ -418,7 +418,7 @@ impl Backend for PiBackend {
 
         let child = tokio::process::Command::new(&cli_path)
             .args(&args)
-            .current_dir(&resolved.working_dir)
+            .current_dir(&intent.workspace_dir)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
@@ -1076,7 +1076,7 @@ mod tests {
     // --- build_subprocess_args tests ---------------------------------------
 
     fn minimal_config() -> PiRpcBackendConfig {
-        serde_json::from_str(r#"{"working_dir": "/tmp"}"#).expect("minimal config")
+        serde_json::from_str(r#"{}"#).expect("minimal config")
     }
 
     #[test]

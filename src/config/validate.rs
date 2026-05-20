@@ -59,8 +59,9 @@ impl ValidationOutcome {
 ///
 /// 1. REQ-CONFIG-14 `name` uniqueness across the document.
 /// 2. REQ-CONFIG-13 `intent_dir` existence (must be a readable directory after
-///    [`resolve_relative`]) and `response_dir` writability (created via
-///    [`std::fs::create_dir_all`] then probed with a temp file).
+///    [`resolve_relative`]), `response_dir` writability (created via
+///    [`std::fs::create_dir_all`] then probed with a temp file), and
+///    `workspace_dir` existence (must be a pre-existing readable directory).
 /// 3. REQ-CONFIG-13 backend selector lookup against `registry`.
 /// 4. REQ-CONFIG-15 path overlap across dirs (warning, not fatal).
 /// 5. REQ-CONFIG-8 per-backend `backend_config` JSON Schema validation, run
@@ -120,12 +121,26 @@ pub(crate) fn validate_cross_field(
             );
         }
 
-        // 4. Backend selector lookup (REQ-CONFIG-13).
+        // 4. workspace_dir existence (REQ-CONFIG-13).
+        let workspace_resolved = resolve_relative(&dir.workspace_dir, config_dir);
+        let workspace_ok = check_workspace_dir(&workspace_resolved, dir, i, &mut outcome.errors);
+        if workspace_ok {
+            push_canonical(
+                &workspace_resolved,
+                &dir.name,
+                "workspace_dir",
+                i,
+                &mut canonical_paths,
+                &mut outcome.warnings,
+            );
+        }
+
+        // 5. Backend selector lookup (REQ-CONFIG-13).
         let lookup_ok = check_backend_selector(dir, i, registry, &mut outcome.errors);
         selector_ok.push(lookup_ok);
     }
 
-    // 5. Overlap detection (REQ-CONFIG-15) — warning only.
+    // 6. Overlap detection (REQ-CONFIG-15) — warning only.
     detect_overlaps(&canonical_paths, &mut outcome.warnings);
 
     // Phase 3b: per-backend schema validation, only for dirs whose selector
@@ -254,6 +269,52 @@ fn check_response_dir(
                 field_path: format!("intent_dirs[{index}].response_dir"),
                 message: format!(
                     "response_dir for `{}` is not writable ({}): {}",
+                    dir.name,
+                    e.kind(),
+                    resolved.display()
+                ),
+                location: None,
+            });
+            false
+        }
+    }
+}
+
+// ---------- workspace_dir existence ----------
+
+/// Check that `workspace_dir` exists and is a directory.
+///
+/// Unlike `response_dir`, we do NOT create it: the workspace is pre-existing
+/// project territory. If it is absent the operator made a configuration error
+/// and should fix it rather than having the runner silently create a new,
+/// empty directory in an unexpected location.
+fn check_workspace_dir(
+    resolved: &Path,
+    dir: &RawIntentDir,
+    index: usize,
+    errors: &mut Vec<ConfigDiagnostic>,
+) -> bool {
+    match std::fs::metadata(resolved) {
+        Ok(meta) if meta.is_dir() => true,
+        Ok(_) => {
+            errors.push(ConfigDiagnostic {
+                severity: Severity::Error,
+                field_path: format!("intent_dirs[{index}].workspace_dir"),
+                message: format!(
+                    "workspace_dir for `{}` exists but is not a directory: {}",
+                    dir.name,
+                    resolved.display()
+                ),
+                location: None,
+            });
+            false
+        }
+        Err(e) => {
+            errors.push(ConfigDiagnostic {
+                severity: Severity::Error,
+                field_path: format!("intent_dirs[{index}].workspace_dir"),
+                message: format!(
+                    "workspace_dir for `{}` is not accessible ({}): {}",
                     dir.name,
                     e.kind(),
                     resolved.display()
@@ -502,6 +563,7 @@ mod tests {
         name: &str,
         intent_dir: &str,
         response_dir: &str,
+        workspace_dir: &str,
         backend: &str,
         backend_config: &TomlValue,
     ) -> RawIntentDir {
@@ -510,7 +572,7 @@ mod tests {
         // would require crate-private access we don't have in tests.
         let bc_inline = toml_value_to_inline(backend_config);
         let toml_doc = format!(
-            "name = \"{name}\"\nintent_dir = \"{intent_dir}\"\nresponse_dir = \"{response_dir}\"\nbackend = \"{backend}\"\nbackend_config = {bc_inline}"
+            "name = \"{name}\"\nintent_dir = \"{intent_dir}\"\nresponse_dir = \"{response_dir}\"\nworkspace_dir = \"{workspace_dir}\"\nbackend = \"{backend}\"\nbackend_config = {bc_inline}"
         );
         toml::from_str::<RawIntentDir>(&toml_doc).expect("RawIntentDir parses")
     }
@@ -527,12 +589,13 @@ mod tests {
             let name = &dir.name;
             let intent_dir = &dir.intent_dir;
             let response_dir = &dir.response_dir;
+            let workspace_dir = &dir.workspace_dir;
             let backend = &dir.backend;
             // write! into a String never fails; the let-binding silences the
             // must-use without forcing unwrap.
             let _ = write!(
                 doc,
-                "[[intent_dirs]]\nname = \"{name}\"\nintent_dir = \"{intent_dir}\"\nresponse_dir = \"{response_dir}\"\nbackend = \"{backend}\"\nbackend_config = {bc_inline}\n",
+                "[[intent_dirs]]\nname = \"{name}\"\nintent_dir = \"{intent_dir}\"\nresponse_dir = \"{response_dir}\"\nworkspace_dir = \"{workspace_dir}\"\nbackend = \"{backend}\"\nbackend_config = {bc_inline}\n",
             );
         }
         toml::from_str::<RawConfig>(&doc).expect("RawConfig parses")
@@ -586,6 +649,7 @@ mod tests {
                 "dup",
                 &intents_str,
                 &responses_str,
+                tmp.path().to_str().unwrap(),
                 "fake",
                 &ok_config_block(),
             ),
@@ -593,6 +657,7 @@ mod tests {
                 "dup",
                 &intents_str,
                 &responses_str,
+                tmp.path().to_str().unwrap(),
                 "fake",
                 &ok_config_block(),
             ),
@@ -629,6 +694,7 @@ mod tests {
                 "a",
                 &intents_str,
                 &responses_str,
+                tmp.path().to_str().unwrap(),
                 "fake",
                 &ok_config_block(),
             ),
@@ -636,6 +702,7 @@ mod tests {
                 "a",
                 &intents_str,
                 &responses_str,
+                tmp.path().to_str().unwrap(),
                 "fake",
                 &ok_config_block(),
             ),
@@ -643,6 +710,7 @@ mod tests {
                 "a",
                 &intents_str,
                 &responses_str,
+                tmp.path().to_str().unwrap(),
                 "fake",
                 &ok_config_block(),
             ),
@@ -650,6 +718,7 @@ mod tests {
                 "a",
                 &intents_str,
                 &responses_str,
+                tmp.path().to_str().unwrap(),
                 "fake",
                 &ok_config_block(),
             ),
@@ -678,6 +747,7 @@ mod tests {
             "x",
             "does-not-exist",
             &responses.display().to_string(),
+            tmp.path().to_str().unwrap(),
             "fake",
             &ok_config_block(),
         )]);
@@ -706,6 +776,7 @@ mod tests {
             "x",
             &intent_as_file.display().to_string(),
             &responses.display().to_string(),
+            tmp.path().to_str().unwrap(),
             "fake",
             &ok_config_block(),
         )]);
@@ -730,6 +801,7 @@ mod tests {
             "x",
             &intents.display().to_string(),
             &responses.display().to_string(),
+            tmp.path().to_str().unwrap(),
             "fake",
             &ok_config_block(),
         )]);
@@ -763,6 +835,7 @@ mod tests {
             "x",
             &intents.display().to_string(),
             &responses.display().to_string(),
+            tmp.path().to_str().unwrap(),
             "fake",
             &ok_config_block(),
         )]);
@@ -802,6 +875,7 @@ mod tests {
                 "a",
                 &shared.display().to_string(),
                 &r1.display().to_string(),
+                tmp.path().to_str().unwrap(),
                 "fake",
                 &ok_config_block(),
             ),
@@ -809,6 +883,7 @@ mod tests {
                 "b",
                 &shared.display().to_string(),
                 &r2.display().to_string(),
+                tmp.path().to_str().unwrap(),
                 "fake",
                 &ok_config_block(),
             ),
@@ -853,6 +928,7 @@ mod tests {
             "x",
             &intents.display().to_string(),
             &responses.display().to_string(),
+            tmp.path().to_str().unwrap(),
             "missing",
             &ok_config_block(),
         )]);
@@ -882,6 +958,7 @@ mod tests {
             "x",
             &intents.display().to_string(),
             &responses.display().to_string(),
+            tmp.path().to_str().unwrap(),
             "fake",
             &ok_config_block(),
         )]);
@@ -907,6 +984,7 @@ mod tests {
             "x",
             &intents.display().to_string(),
             &responses.display().to_string(),
+            tmp.path().to_str().unwrap(),
             "fake",
             &empty_config_block(),
         )]);
@@ -935,6 +1013,7 @@ mod tests {
             "x",
             &intents.display().to_string(),
             &responses.display().to_string(),
+            tmp.path().to_str().unwrap(),
             "missing",
             &empty_config_block(),
         )]);
@@ -949,6 +1028,70 @@ mod tests {
         assert!(
             schema_diags.is_empty(),
             "unknown selector should suppress schema validation, got {schema_diags:?}"
+        );
+    }
+
+    // ---------- pointer translation ----------
+
+    // ---------- workspace_dir existence ----------
+
+    #[test]
+    fn missing_workspace_dir_is_fatal() {
+        let tmp = TempDir::new().unwrap();
+        let intents = tmp.path().join("intents");
+        let responses = tmp.path().join("responses");
+        std::fs::create_dir_all(&intents).unwrap();
+        std::fs::create_dir_all(&responses).unwrap();
+
+        let raw = raw_with(&[make_dir(
+            "x",
+            &intents.display().to_string(),
+            &responses.display().to_string(),
+            "does-not-exist",
+            "fake",
+            &ok_config_block(),
+        )]);
+
+        let outcome = validate_cross_field(&raw, tmp.path(), &registry_with("fake"));
+
+        assert!(
+            outcome
+                .errors
+                .iter()
+                .any(|d| d.field_path == "intent_dirs[0].workspace_dir"),
+            "expected fatal diagnostic on missing workspace_dir, got {:?}",
+            outcome.errors
+        );
+    }
+
+    #[test]
+    fn workspace_dir_pointing_at_file_is_fatal() {
+        let tmp = TempDir::new().unwrap();
+        let intents = tmp.path().join("intents");
+        let responses = tmp.path().join("responses");
+        let workspace_as_file = tmp.path().join("im-a-file");
+        std::fs::create_dir_all(&intents).unwrap();
+        std::fs::create_dir_all(&responses).unwrap();
+        std::fs::write(&workspace_as_file, "not a dir").unwrap();
+
+        let raw = raw_with(&[make_dir(
+            "x",
+            &intents.display().to_string(),
+            &responses.display().to_string(),
+            &workspace_as_file.display().to_string(),
+            "fake",
+            &ok_config_block(),
+        )]);
+
+        let outcome = validate_cross_field(&raw, tmp.path(), &registry_with("fake"));
+
+        assert!(
+            outcome
+                .errors
+                .iter()
+                .any(|d| d.field_path == "intent_dirs[0].workspace_dir"),
+            "expected fatal diagnostic when workspace_dir is a file, got {:?}",
+            outcome.errors
         );
     }
 

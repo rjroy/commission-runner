@@ -137,9 +137,10 @@ mod tests {
             dir_name: "test".into(),
             body: "hello".into(),
             frontmatter: serde_json::json!({}),
-            // Deliberately invalid: resolved_config is missing working_dir,
-            // which the typed deserialize at the lifecycle boundary catches.
+            // Deliberately invalid: resolved_config is missing required
+            // fields, which the typed deserialize at the lifecycle boundary catches.
             resolved_config: serde_json::json!({}),
+            workspace_dir: tempdir.path().to_path_buf(),
             cancellation_deadline: Duration::from_secs(1),
         };
         let (sink, _rx) = TurnSink::new(TurnSink::DEFAULT_CAPACITY);

@@ -146,6 +146,7 @@ mod tests {
             // Deliberately invalid: resolved_config is missing workspace_dir,
             // which the typed deserialize at the lifecycle boundary catches.
             resolved_config: serde_json::json!({}),
+            workspace_dir: tempdir.path().to_path_buf(),
             cancellation_deadline: Duration::from_secs(1),
         };
         let (sink, _rx) = TurnSink::new(TurnSink::DEFAULT_CAPACITY);

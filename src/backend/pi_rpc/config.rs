@@ -16,18 +16,12 @@ use serde_json::{json, Value};
 
 /// Operator-supplied configuration for one `pi-rpc` backend instance.
 ///
-/// `working_dir` is the only required field; every other field has a
-/// documented default. `deny_unknown_fields` mirrors the JSON Schema's
-/// `additionalProperties: false` so a typo at the typed-deserialize layer
-/// surfaces the same way as one caught earlier by the schema.
+/// Every field has a documented default. `deny_unknown_fields` mirrors the JSON
+/// Schema's `additionalProperties: false` so a typo at the typed-deserialize
+/// layer surfaces the same way as one caught earlier by the schema.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct PiRpcBackendConfig {
-    /// Working directory the agent operates against.
-    ///
-    /// Mapped to the pi CLI's working directory. Required; no default.
-    pub working_dir: PathBuf,
-
     /// Model identifier. `None` lets the pi CLI pick its default.
     /// Override-allowed.
     #[serde(default)]
@@ -119,13 +113,8 @@ pub fn schema() -> Value {
         "$schema": "http://json-schema.org/draft-07/schema#",
         "type": "object",
         "additionalProperties": false,
-        "required": ["working_dir"],
+        "required": [],
         "properties": {
-            "working_dir": {
-                "type": "string",
-                "minLength": 1,
-                "description": "Working directory the agent operates against. Required."
-            },
             "model": {
                 "type": ["string", "null"],
                 "description": "Model identifier; null defers to the pi CLI default. Override-allowed."
@@ -182,9 +171,8 @@ mod tests {
     // 1. Minimal config deserializes with all optional fields absent.
     #[test]
     fn minimal_config_deserializes() {
-        let cfg: PiRpcBackendConfig = serde_json::from_str(r#"{"working_dir": "/tmp/test"}"#)
+        let cfg: PiRpcBackendConfig = serde_json::from_str(r#"{}"#)
             .expect("minimal config deserializes");
-        assert_eq!(cfg.working_dir, PathBuf::from("/tmp/test"));
         assert!(!cfg.no_context_files);
         assert!(cfg.model.is_none());
         assert!(cfg.provider.is_none());
@@ -199,8 +187,7 @@ mod tests {
     // 2. deny_unknown_fields rejects unrecognised keys.
     #[test]
     fn schema_rejects_unknown_fields() {
-        let result =
-            serde_json::from_str::<PiRpcBackendConfig>(r#"{"working_dir": "/tmp", "bogus": 1}"#);
+        let result = serde_json::from_str::<PiRpcBackendConfig>(r#"{"bogus": 1}"#);
         assert!(
             result.is_err(),
             "unknown field must fail deny_unknown_fields"
@@ -211,7 +198,7 @@ mod tests {
     #[test]
     fn schema_rejects_invalid_thinking() {
         let result = serde_json::from_str::<PiRpcBackendConfig>(
-            r#"{"working_dir": "/tmp", "thinking": "bogus"}"#,
+            r#"{"thinking": "bogus"}"#,
         );
         assert!(
             result.is_err(),
@@ -247,7 +234,7 @@ mod tests {
     #[test]
     fn no_context_files_defaults_false() {
         let cfg: PiRpcBackendConfig =
-            serde_json::from_str(r#"{"working_dir": "/tmp"}"#).expect("deserializes");
+            serde_json::from_str(r#"{}"#).expect("deserializes");
         assert!(!cfg.no_context_files);
     }
 

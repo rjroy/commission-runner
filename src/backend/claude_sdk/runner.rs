@@ -430,7 +430,7 @@ impl Backend for ClaudeBackend {
 
         let child = tokio::process::Command::new(&cli_path)
             .args(&args)
-            .current_dir(&resolved.workspace_dir)
+            .current_dir(&intent.workspace_dir)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
@@ -663,9 +663,8 @@ mod tests {
         TurnSink::new(TurnSink::DEFAULT_CAPACITY)
     }
 
-    fn cfg_with_workspace(workspace: PathBuf) -> ClaudeBackendConfig {
+    fn default_cfg() -> ClaudeBackendConfig {
         ClaudeBackendConfig {
-            workspace_dir: workspace,
             system_prompt: None,
             model: None,
             max_turns: None,
@@ -910,10 +909,9 @@ mod tests {
 
     #[test]
     fn build_subprocess_args_carries_system_prompt() {
-        let workspace = PathBuf::from("/tmp");
         let cfg = ClaudeBackendConfig {
             system_prompt: Some("OVERRIDE".into()),
-            ..cfg_with_workspace(workspace)
+            ..default_cfg()
         };
         let args: Vec<String> = build_subprocess_args(&cfg)
             .iter()
@@ -928,7 +926,7 @@ mod tests {
 
     #[test]
     fn build_subprocess_args_no_system_prompt_when_none() {
-        let cfg = cfg_with_workspace(PathBuf::from("/tmp"));
+        let cfg = default_cfg();
         let has_system_prompt = build_subprocess_args(&cfg)
             .iter()
             .any(|a| a.to_string_lossy() == "--system-prompt");
@@ -937,7 +935,7 @@ mod tests {
 
     #[test]
     fn build_subprocess_args_mandatory_flags_always_present() {
-        let cfg = cfg_with_workspace(PathBuf::from("/tmp"));
+        let cfg = default_cfg();
         let args: Vec<String> = build_subprocess_args(&cfg)
             .iter()
             .map(|a| a.to_string_lossy().into_owned())
@@ -953,7 +951,7 @@ mod tests {
     fn build_subprocess_args_permission_mode_bypass() {
         let cfg = ClaudeBackendConfig {
             permission_mode: PermissionMode::BypassPermissions,
-            ..cfg_with_workspace(PathBuf::from("/tmp"))
+            ..default_cfg()
         };
         let args: Vec<String> = build_subprocess_args(&cfg)
             .iter()
@@ -970,7 +968,7 @@ mod tests {
     fn build_subprocess_args_allowed_tools_joined() {
         let cfg = ClaudeBackendConfig {
             allowed_tools: Some(vec!["read_file".into(), "write_file".into()]),
-            ..cfg_with_workspace(PathBuf::from("/tmp"))
+            ..default_cfg()
         };
         let args: Vec<String> = build_subprocess_args(&cfg)
             .iter()
@@ -983,7 +981,7 @@ mod tests {
     fn build_subprocess_args_empty_tools_omitted() {
         let cfg = ClaudeBackendConfig {
             allowed_tools: Some(vec![]),
-            ..cfg_with_workspace(PathBuf::from("/tmp"))
+            ..default_cfg()
         };
         let has_allowed_tools = build_subprocess_args(&cfg)
             .iter()
@@ -995,7 +993,7 @@ mod tests {
     fn build_subprocess_args_max_turns() {
         let cfg = ClaudeBackendConfig {
             max_turns: Some(5),
-            ..cfg_with_workspace(PathBuf::from("/tmp"))
+            ..default_cfg()
         };
         let args: Vec<String> = build_subprocess_args(&cfg)
             .iter()
@@ -1236,7 +1234,6 @@ mod tests {
     async fn run_returns_internal_when_mcp_servers_is_configured() {
         let workspace = tempdir().expect("tempdir");
         let resolved_config = json!({
-            "workspace_dir": workspace.path().to_str().unwrap(),
             "mcp_servers": {"type": "stdio"}
         });
         let backend = ClaudeBackend {
@@ -1249,6 +1246,7 @@ mod tests {
             body: "hi".into(),
             frontmatter: json!({}),
             resolved_config,
+            workspace_dir: workspace.path().to_path_buf(),
             cancellation_deadline: Duration::from_secs(10),
         };
         let (sink, _rx) = sink_pair();
@@ -1271,15 +1269,14 @@ mod tests {
             cli_path: cli.clone(),
             cli_version: "1.0.0".into(),
         };
-        let resolved_config = json!({
-            "workspace_dir": workspace.path().to_str().unwrap()
-        });
+        let resolved_config = json!({});
         let intent = crate::backend::ResolvedIntent {
             intent_id: 1,
             dir_name: "test".into(),
             body: "hi".into(),
             frontmatter: json!({}),
             resolved_config,
+            workspace_dir: workspace.path().to_path_buf(),
             cancellation_deadline: Duration::from_secs(10),
         };
         let (sink, _rx) = sink_pair();
@@ -1295,7 +1292,7 @@ mod tests {
     fn grace_cfg(grace_secs: Option<u32>) -> ClaudeBackendConfig {
         ClaudeBackendConfig {
             cancellation_grace_secs: grace_secs,
-            ..cfg_with_workspace(PathBuf::from("/tmp"))
+            ..default_cfg()
         }
     }
 

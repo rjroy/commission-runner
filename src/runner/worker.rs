@@ -201,6 +201,7 @@ pub fn spawn_worker(
         dir_name: dir.name.clone(),
         intent_dir: dir.intent_dir.clone(),
         response_dir: dir.response_dir.clone(),
+        workspace_dir: dir.workspace_dir.clone(),
         backend,
         backend_name: dir.backend.clone(),
         backend_config: dir.backend_config.clone(),
@@ -234,6 +235,7 @@ struct LoopState {
     dir_name: String,
     intent_dir: std::path::PathBuf,
     response_dir: std::path::PathBuf,
+    workspace_dir: std::path::PathBuf,
     backend: Box<dyn Backend + Send + Sync>,
     backend_name: String,
     backend_config: serde_json::Value,
@@ -253,6 +255,7 @@ impl LoopState {
             dir_name: self.dir_name.clone(),
             intent_dir: self.intent_dir.clone(),
             response_dir: self.response_dir.clone(),
+            workspace_dir: self.workspace_dir.clone(),
             backend: &*self.backend,
             backend_name: self.backend_name.clone(),
             backend_config: self.backend_config.clone(),
@@ -355,6 +358,7 @@ mod tests {
             name: "alpha".to_string(),
             intent_dir: env.intent_tmp.path().to_path_buf(),
             response_dir: env.response_tmp.path().to_path_buf(),
+            workspace_dir: env.intent_tmp.path().to_path_buf(),
             backend: backend.to_string(),
             backend_config: json!({}),
         }
@@ -729,6 +733,7 @@ mod tests {
             name: "alpha".to_string(),
             intent_dir: env.intent_tmp.path().to_path_buf(),
             response_dir: env.response_tmp.path().to_path_buf(),
+            workspace_dir: env.intent_tmp.path().to_path_buf(),
             backend: "timestamped".to_string(),
             backend_config: json!({}),
         };
@@ -848,6 +853,7 @@ mod tests {
             name: "alpha".to_string(),
             intent_dir: env.intent_tmp.path().to_path_buf(),
             response_dir: bad_response_dir,
+            workspace_dir: env.intent_tmp.path().to_path_buf(),
             backend: "fake".to_string(),
             backend_config: json!({}),
         };
@@ -900,6 +906,7 @@ mod tests {
             name: "alpha".to_string(),
             intent_dir: alpha_intent_tmp.path().to_path_buf(),
             response_dir: alpha_response_tmp.path().to_path_buf(),
+            workspace_dir: alpha_intent_tmp.path().to_path_buf(),
             backend: "fake".to_string(),
             backend_config: json!({}),
         };
@@ -907,6 +914,7 @@ mod tests {
             name: "beta".to_string(),
             intent_dir: beta_intent_tmp.path().to_path_buf(),
             response_dir: beta_response_tmp.path().to_path_buf(),
+            workspace_dir: beta_intent_tmp.path().to_path_buf(),
             backend: "fake".to_string(),
             backend_config: json!({}),
         };
@@ -999,6 +1007,7 @@ mod tests {
             name: "alpha".to_string(),
             intent_dir: env.intent_tmp.path().to_path_buf(),
             response_dir: nested.clone(),
+            workspace_dir: env.intent_tmp.path().to_path_buf(),
             backend: "fake".to_string(),
             backend_config: json!({}),
         };
