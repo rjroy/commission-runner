@@ -478,6 +478,7 @@ mod tests {
                 name: dir_name.to_string(),
                 intent_dir: intent_dir.clone(),
                 response_dir,
+                workspace_dir: temp.path().to_path_buf(),
                 backend: "fake".to_string(),
                 backend_config: serde_json::json!({}),
             }],

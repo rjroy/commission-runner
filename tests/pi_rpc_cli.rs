@@ -97,6 +97,7 @@ async fn pi_rpc_integration_smoke_test() {
         body: "ping".into(),
         frontmatter: json!({}),
         resolved_config,
+        workspace_dir: working_dir.path().to_path_buf(),
         cancellation_deadline: Duration::from_secs(45),
     };
 

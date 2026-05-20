@@ -57,8 +57,12 @@ fn internal_err(message: impl Into<String>) -> BackendError {
 /// 2. Resolve the `claude` CLI path (explicit override or `which`).
 /// 3. Confirm the binary exists and (on Unix) carries an executable bit.
 /// 4. Run `--version` with a 2s timeout, capturing stdout for diagnostics.
-/// 5. Confirm `workspace_dir` is an existing, writable directory.
-/// 6. Return the constructed [`ClaudeBackend`].
+/// 5. Return the constructed [`ClaudeBackend`].
+///
+/// `workspace_dir` is now a per-intent-dir tuple field on `[[intent_dirs]]`
+/// rather than a per-backend config field. The validator checks its existence
+/// at config-load time; the runner passes it to the backend via
+/// [`ResolvedIntent::workspace_dir`] at dispatch time.
 ///
 /// Failures are mapped to [`BackendError`] with code [`BackendErrorCode::Internal`]:
 /// schema validation already gated the config block, so any failure observed
@@ -68,9 +72,8 @@ fn internal_err(message: impl Into<String>) -> BackendError {
 /// # Errors
 ///
 /// Returns [`BackendError`] for any of: deserialize failure (would-be schema
-/// bug), CLI path not resolvable, CLI not executable, `--version` probe
-/// failure (non-zero exit, timeout, or process spawn error), or `workspace_dir`
-/// failing the existence/writability checks.
+/// bug), CLI path not resolvable, CLI not executable, or `--version` probe
+/// failure (non-zero exit, timeout, or process spawn error).
 pub fn build(config: &Value) -> Result<Box<dyn Backend + Send + Sync>, BackendError> {
     let config: ClaudeBackendConfig = serde_json::from_value(config.clone()).map_err(|e| {
         // Schema validation in the registry has already accepted this value, so
@@ -83,7 +86,6 @@ pub fn build(config: &Value) -> Result<Box<dyn Backend + Send + Sync>, BackendEr
     let cli_path = resolve_cli_path(&config)?;
     verify_cli_executable(&cli_path)?;
     let cli_version = probe_cli_version(&cli_path)?;
-    verify_workspace_writable(&config.workspace_dir)?;
 
     Ok(Box::new(ClaudeBackend {
         cli_path,
@@ -211,52 +213,6 @@ fn truncate_stderr(s: &str) -> String {
     out
 }
 
-/// Confirm `workspace_dir` exists, is a directory, and is writable.
-///
-/// Writability is established positively by writing a probe file rather than
-/// reading the bits off `metadata.permissions()`: filesystem ACLs, mount
-/// options, and `SELinux` rules can deny a write that the bits suggest is
-/// allowed. A real write costs roughly nothing here and answers the question
-/// authoritatively.
-fn verify_workspace_writable(path: &Path) -> Result<(), BackendError> {
-    let metadata = std::fs::metadata(path).map_err(|e| {
-        internal_err(format!(
-            "workspace_dir not accessible at {}: {e}",
-            path.display()
-        ))
-    })?;
-
-    if !metadata.is_dir() {
-        return Err(internal_err(format!(
-            "workspace_dir is not a directory: {}",
-            path.display()
-        )));
-    }
-
-    let probe_name = format!(
-        ".commission-runner-write-probe-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos())
-    );
-    let probe_path = path.join(&probe_name);
-
-    std::fs::write(&probe_path, b"x").map_err(|e| {
-        internal_err(format!(
-            "workspace_dir not writable: {}: {e}",
-            path.display()
-        ))
-    })?;
-
-    // Best-effort cleanup; if removal fails the probe file persists and the
-    // operator can clean it up. The factory's job is answered the moment the
-    // write succeeded.
-    let _ = std::fs::remove_file(&probe_path);
-
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -297,9 +253,8 @@ mod tests {
         fs::write(path, body).expect("write fake claude script");
     }
 
-    fn config_for(cli: &Path, workspace: &Path) -> Value {
+    fn config_for(cli: &Path) -> Value {
         json!({
-            "workspace_dir": workspace.to_string_lossy(),
             "claude_cli_path": cli.to_string_lossy(),
         })
     }
@@ -310,7 +265,6 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn build_succeeds_with_executable_cli_and_writable_workspace() {
         let tmp = tempdir().expect("tempdir");
-        let workspace = tempdir().expect("workspace tempdir");
 
         let cli = tmp.path().join("claude");
         write_executable(
@@ -320,7 +274,7 @@ mod tests {
              echo 'unexpected invocation' 1>&2; exit 2\n",
         );
 
-        let cfg = config_for(&cli, workspace.path());
+        let cfg = config_for(&cli);
         build_in_blocking(cfg)
             .await
             .expect("build should succeed for executable CLI + writable workspace");
@@ -331,10 +285,9 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn build_fails_when_cli_path_missing() {
         let tmp = tempdir().expect("tempdir");
-        let workspace = tempdir().expect("workspace tempdir");
 
         let cli = tmp.path().join("does-not-exist-claude");
-        let cfg = config_for(&cli, workspace.path());
+        let cfg = config_for(&cli);
 
         let err = build_in_blocking(cfg)
             .await
@@ -347,66 +300,11 @@ mod tests {
         );
     }
 
-    // 3. Failure: workspace_dir does not exist.
-    #[cfg(unix)]
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn build_fails_when_workspace_dir_missing() {
-        let tmp = tempdir().expect("tempdir");
-
-        let cli = tmp.path().join("claude");
-        write_executable(
-            &cli,
-            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo '1.2.3'; exit 0; fi\nexit 2\n",
-        );
-
-        let bogus_workspace = tmp.path().join("nope-not-a-real-dir");
-        let cfg = config_for(&cli, &bogus_workspace);
-
-        let err = build_in_blocking(cfg)
-            .await
-            .expect_err("missing workspace must fail");
-        assert_eq!(err.code, BackendErrorCode::Internal);
-        assert!(
-            err.message.contains("workspace_dir not accessible"),
-            "expected workspace-not-accessible error, got: {}",
-            err.message
-        );
-    }
-
-    // 4. Failure: workspace_dir is a regular file, not a directory.
-    #[cfg(unix)]
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn build_fails_when_workspace_dir_is_a_file() {
-        let tmp = tempdir().expect("tempdir");
-
-        let cli = tmp.path().join("claude");
-        write_executable(
-            &cli,
-            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo '1.2.3'; exit 0; fi\nexit 2\n",
-        );
-
-        let workspace_file = tmp.path().join("workspace-but-actually-a-file");
-        fs::write(&workspace_file, b"hi").expect("write file");
-
-        let cfg = config_for(&cli, &workspace_file);
-
-        let err = build_in_blocking(cfg)
-            .await
-            .expect_err("file-as-workspace must fail");
-        assert_eq!(err.code, BackendErrorCode::Internal);
-        assert!(
-            err.message.contains("not a directory"),
-            "expected not-a-directory error, got: {}",
-            err.message
-        );
-    }
-
     // 5. Failure: --version exits non-zero, stderr captured (truncated).
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn build_fails_when_version_probe_returns_non_zero() {
         let tmp = tempdir().expect("tempdir");
-        let workspace = tempdir().expect("workspace tempdir");
 
         let cli = tmp.path().join("claude");
         // Emit a long stderr to confirm truncation kicks in.
@@ -414,7 +312,7 @@ mod tests {
         let body = format!("#!/bin/sh\necho '{long_stderr}' 1>&2\nexit 7\n");
         write_executable(&cli, &body);
 
-        let cfg = config_for(&cli, workspace.path());
+        let cfg = config_for(&cli);
         let err = build_in_blocking(cfg)
             .await
             .expect_err("non-zero --version must fail");
@@ -442,13 +340,12 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn build_fails_when_version_probe_hangs() {
         let tmp = tempdir().expect("tempdir");
-        let workspace = tempdir().expect("workspace tempdir");
 
         let cli = tmp.path().join("claude");
         // Sleep for 5s — well beyond the 2s probe timeout.
         write_executable(&cli, "#!/bin/sh\nsleep 5\n");
 
-        let cfg = config_for(&cli, workspace.path());
+        let cfg = config_for(&cli);
 
         let started = std::time::Instant::now();
         let err = build_in_blocking(cfg)

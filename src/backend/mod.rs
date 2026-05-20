@@ -297,6 +297,10 @@ pub struct ResolvedIntent {
     pub frontmatter: Value,
     /// Backend-specific configuration after override and schema validation.
     pub resolved_config: Value,
+    /// Working directory the backend agent operates against. Passed as `cwd`
+    /// to every subprocess spawned for this intent. Set from the owning
+    /// `[[intent_dirs]]` entry's `workspace_dir`.
+    pub workspace_dir: std::path::PathBuf,
     /// Soft deadline. Backends should observe `cancel` rather than this value
     /// directly; the runner enforces the hard-abort deadline at a higher layer.
     pub cancellation_deadline: Duration,
@@ -353,6 +357,7 @@ mod tests {
             body: "hello".into(),
             frontmatter: json!({}),
             resolved_config: json!({}),
+            workspace_dir: std::path::PathBuf::from("/tmp"),
             cancellation_deadline: Duration::from_secs(1),
         }
     }

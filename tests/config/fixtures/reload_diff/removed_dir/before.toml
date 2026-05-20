@@ -4,6 +4,7 @@ schema_version = 1
 name = "alpha"
 intent_dir = "${TMP}/intents-a"
 response_dir = "${TMP}/responses-a"
+workspace_dir = "${TMP}/intents-a"
 backend = "fake"
 backend_config = { model = "opus" }
 
@@ -11,5 +12,6 @@ backend_config = { model = "opus" }
 name = "beta"
 intent_dir = "${TMP}/intents-b"
 response_dir = "${TMP}/responses-b"
+workspace_dir = "${TMP}/intents-b"
 backend = "fake"
 backend_config = { model = "haiku" }

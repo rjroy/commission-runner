@@ -196,6 +196,7 @@ pub fn diff(prior: &ResolvedConfig, new: &ResolvedConfig) -> Result<ConfigDiff, 
 fn needs_rebuild(prior: &ResolvedIntentDir, new: &ResolvedIntentDir) -> bool {
     prior.intent_dir != new.intent_dir
         || prior.response_dir != new.response_dir
+        || prior.workspace_dir != new.workspace_dir
         || prior.backend != new.backend
         || prior.backend_config != new.backend_config
 }
@@ -223,6 +224,7 @@ mod tests {
             name: name.to_owned(),
             intent_dir: PathBuf::from(intent),
             response_dir: PathBuf::from(response),
+            workspace_dir: PathBuf::from("/workspace"),
             backend: backend.to_owned(),
             backend_config: json!({"model": "opus"}),
         }

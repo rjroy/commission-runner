@@ -452,13 +452,15 @@ mod tests {
     fn render_claude_sdk_filter_excludes_pi_rpc() {
         let r = full_registry();
         let out = render(&r, Some("claude-sdk"));
+        // permission_mode is a claude-sdk-specific field (not in pi-rpc schema).
         assert!(
-            out.contains("workspace_dir"),
-            "must include claude-sdk required field"
+            out.contains("permission_mode"),
+            "must include claude-sdk field"
         );
+        // pi_cli_path is a pi-rpc-specific field (not in claude-sdk schema).
         assert!(
-            !out.contains("working_dir"),
-            "must not include pi-rpc required field"
+            !out.contains("pi_cli_path"),
+            "must not include pi-rpc field"
         );
     }
 
@@ -466,13 +468,12 @@ mod tests {
     fn render_pi_rpc_filter_excludes_claude_sdk() {
         let r = full_registry();
         let out = render(&r, Some("pi-rpc"));
+        // pi_cli_path is a pi-rpc-specific field (not in claude-sdk schema).
+        assert!(out.contains("pi_cli_path"), "must include pi-rpc field");
+        // permission_mode is a claude-sdk-specific field (not in pi-rpc schema).
         assert!(
-            out.contains("working_dir"),
-            "must include pi-rpc required field"
-        );
-        assert!(
-            !out.contains("workspace_dir"),
-            "must not include claude-sdk required field"
+            !out.contains("permission_mode"),
+            "must not include claude-sdk field"
         );
     }
 
@@ -523,10 +524,10 @@ mod tests {
     fn render_required_field_not_commented_out() {
         let r = full_registry();
         let out = render(&r, Some("claude-sdk"));
-        // Required field workspace_dir must appear as an uncommented assignment.
+        // The [globals] structural field schema_version is required in TOML.
         assert!(
-            out.contains("\nworkspace_dir = "),
-            "required field must not be commented out"
+            out.contains("\nschema_version = 1"),
+            "required TOML field must not be commented out"
         );
     }
 

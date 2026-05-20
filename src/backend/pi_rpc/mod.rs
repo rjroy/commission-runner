@@ -123,7 +123,6 @@ mod tests {
         register(&mut r).expect("register");
 
         let cfg = serde_json::json!({
-            "working_dir": workspace.path().to_string_lossy(),
             "pi_cli_path": cli.to_string_lossy(),
         });
 
@@ -137,16 +136,17 @@ mod tests {
             dir_name: "test".into(),
             body: "hello".into(),
             frontmatter: serde_json::json!({}),
-            // Deliberately invalid: resolved_config is missing working_dir,
-            // which the typed deserialize at the lifecycle boundary catches.
-            resolved_config: serde_json::json!({}),
+            // Deliberately invalid: `model` is an integer instead of string
+            // so deserialization fails at the lifecycle boundary.
+            resolved_config: serde_json::json!({"model": 123}),
+            workspace_dir: workspace.path().to_path_buf(),
             cancellation_deadline: Duration::from_secs(1),
         };
         let (sink, _rx) = TurnSink::new(TurnSink::DEFAULT_CAPACITY);
         let err = backend
             .run(&intent, CancellationToken::new(), sink)
             .await
-            .expect_err("missing working_dir must error");
+            .expect_err("invalid model type must error");
         assert_eq!(err.code, BackendErrorCode::Internal);
         assert!(
             err.message.contains("resolved_config deserialize"),

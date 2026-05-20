@@ -418,6 +418,7 @@ fn hot_reload_re_resolves_env_vars_and_diff_catches_resolved_value_change() {
          name = \"alpha\"\n\
          intent_dir = \"{i}\"\n\
          response_dir = \"{r}\"\n\
+         workspace_dir = \"{i}\"\n\
          backend = \"fake\"\n\
          backend_config = {{ model = \"opus\", api_key = \"${{SECRET}}\" }}\n",
         i = intents.display(),
@@ -498,6 +499,7 @@ fn reload_with_invalid_after_returns_rejected_not_err() {
          name = \"alpha\"\n\
          intent_dir = \"{i}\"\n\
          response_dir = \"{r}\"\n\
+         workspace_dir = \"{i}\"\n\
          backend = \"fake\"\n\
          backend_config = {{ model = \"opus\" }}\n",
         i = intents.display(),
@@ -516,12 +518,14 @@ fn reload_with_invalid_after_returns_rejected_not_err() {
          name = \"alpha\"\n\
          intent_dir = \"{i}\"\n\
          response_dir = \"{r}\"\n\
+         workspace_dir = \"{i}\"\n\
          backend = \"fake\"\n\
          backend_config = {{ model = \"opus\" }}\n\
          [[intent_dirs]]\n\
          name = \"alpha\"\n\
          intent_dir = \"{i}\"\n\
          response_dir = \"{r}\"\n\
+         workspace_dir = \"{i}\"\n\
          backend = \"fake\"\n\
          backend_config = {{ model = \"haiku\" }}\n",
         i = intents.display(),
@@ -567,6 +571,7 @@ fn end_to_end_load_then_reload_no_change_yields_empty_diff() {
          name = \"alpha\"\n\
          intent_dir = \"{i}\"\n\
          response_dir = \"{r}\"\n\
+         workspace_dir = \"{i}\"\n\
          backend = \"fake\"\n\
          backend_config = {{ model = \"opus\" }}\n",
         i = intents.display(),
@@ -618,6 +623,7 @@ fn load_with_lookup_resolves_paths_and_globals_through_public_api() {
          name = \"alpha\"\n\
          intent_dir = \"{i}\"\n\
          response_dir = \"{r}\"\n\
+         workspace_dir = \"{i}\"\n\
          backend = \"fake\"\n\
          backend_config = {{ model = \"opus\" }}\n",
         i = intents.display(),

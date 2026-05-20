@@ -207,6 +207,10 @@ pub(crate) struct RawIntentDir {
     pub intent_dir: String,
     /// Response output directory (resolved against the config dir).
     pub response_dir: String,
+    /// Working directory the backend agent operates against (resolved against
+    /// the config dir). The runner passes this as `cwd` to every subprocess
+    /// spawned for this entry.
+    pub workspace_dir: String,
     /// Backend selector. Phase 3 looks this up in the registry.
     pub backend: String,
     /// Backend-specific configuration block. Left opaque here; phase 3
