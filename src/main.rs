@@ -11,6 +11,7 @@ use std::process::ExitCode;
 use clap::Parser;
 use commission_runner::backend::registry::{self, Registry};
 use commission_runner::config;
+use commission_runner::config::schema_help;
 use commission_runner::log;
 use commission_runner::runner;
 use commission_runner::state::cli::{run_db, run_state, DbCommand, StateCommand};
@@ -18,7 +19,8 @@ use commission_runner::state::cli::{run_db, run_state, DbCommand, StateCommand};
 #[derive(Debug, Parser)]
 #[command(
     name = "commission-runner",
-    about = "A service that dispatches per-directory intents to pluggable backends."
+    about = "A service that dispatches per-directory intents to pluggable backends.",
+    after_help = "Run 'commission-runner config schema' to see a full annotated config file reference."
 )]
 struct Cli {
     /// Path to the global config file (REQ-STATE-14, REQ-CONFIG-2).
@@ -47,6 +49,34 @@ enum TopCommand {
     Db {
         #[command(subcommand)]
         cmd: DbCommand,
+    },
+    /// Show config file reference and backend schemas.
+    ///
+    /// Use this to understand the config file format before writing or
+    /// updating commission-runner.toml. The output is a complete, annotated
+    /// TOML reference covering every field, its type, default, and
+    /// override rules -- enough for an LLM or a human to produce a correct
+    /// config from scratch.
+    Config {
+        #[command(subcommand)]
+        cmd: ConfigCommand,
+    },
+}
+
+#[derive(Debug, clap::Subcommand)]
+enum ConfigCommand {
+    /// Print a full annotated TOML config file reference.
+    ///
+    /// Shows globals, intent_dirs structure, and per-backend backend_config
+    /// schemas for all registered backends. Pass --backend to narrow output
+    /// to a single backend.
+    ///
+    /// Registered backends: claude-sdk, pi-rpc
+    Schema {
+        /// Show only the backend_config schema for this backend.
+        /// Registered names: claude-sdk, pi-rpc
+        #[arg(long, value_name = "NAME")]
+        backend: Option<String>,
     },
 }
 
@@ -110,5 +140,12 @@ async fn main() -> ExitCode {
                 }
             }
         }
+        TopCommand::Config { cmd } => match cmd {
+            ConfigCommand::Schema { backend } => {
+                let registry = registry::default_with_backends();
+                print!("{}", schema_help::render(&registry, backend.as_deref()));
+                ExitCode::SUCCESS
+            }
+        },
     }
 }
