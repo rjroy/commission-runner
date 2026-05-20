@@ -41,6 +41,7 @@ pub mod error;
 pub mod interpolate;
 pub mod parse;
 pub mod reload;
+pub mod schema_help;
 pub mod validate;
 
 pub use error::{ConfigDiagnostic, ConfigError, Severity, TextLocation, REDACTION_MARKER};

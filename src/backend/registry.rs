@@ -243,6 +243,18 @@ impl Registry {
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
+
+    /// Iterate over all registered selectors and their entries, in
+    /// lexicographic selector order.
+    ///
+    /// Sorted so callers (e.g. `config schema`) get stable output regardless
+    /// of `HashMap` iteration order.
+    pub fn iter_sorted(&self) -> impl Iterator<Item = (&str, &BackendEntry)> {
+        let mut pairs: Vec<(&str, &BackendEntry)> =
+            self.entries.iter().map(|(k, v)| (k.as_str(), v)).collect();
+        pairs.sort_by_key(|(k, _)| *k);
+        pairs.into_iter()
+    }
 }
 
 impl Default for Registry {
