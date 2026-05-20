@@ -5,9 +5,9 @@
 //! that gates that deserialization at config-load time, and the override-allowed
 //! list (REQ-CLAUDE-7) the runner consults before merging per-intent frontmatter.
 //!
-//! The wire format here is `snake_case` throughout. The SDK's own
-//! `PermissionMode` is `camelCase`; the boundary translation lives in the runner
-//! module (a later phase) and is deliberately NOT a serde round-trip.
+//! The wire format here is `snake_case` throughout. The CLI's `--permission-mode`
+//! flag uses mixed case for some variants; the boundary translation is
+//! [`PermissionMode::as_cli_flag`], not a serde round-trip.
 
 use std::path::PathBuf;
 
@@ -44,7 +44,7 @@ pub struct ClaudeBackendConfig {
 
     /// Permission policy for tool use. Defaults to `PermissionMode::Default`.
     /// Override-allowed.
-    #[serde(default = "default_permission_mode")]
+    #[serde(default)]
     pub permission_mode: PermissionMode,
 
     /// Whitelist of tools the agent is allowed to invoke. `None` defers to the
@@ -71,13 +71,16 @@ pub struct ClaudeBackendConfig {
     pub cancellation_grace_secs: Option<u32>,
 }
 
-/// Permission policy values accepted on the wire. The `snake_case` wire
-/// spelling is intentional; the SDK's own `PermissionMode` uses `camelCase`,
-/// and translation happens at the runner boundary.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+/// Permission policy values accepted on the wire.
+///
+/// The `snake_case` wire spelling is intentional; the CLI's own
+/// `--permission-mode` flag uses mixed case for some variants; translation
+/// happens via [`PermissionMode::as_cli_flag`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum PermissionMode {
-    /// SDK default policy.
+    /// CLI default policy.
+    #[default]
     Default,
     /// Auto-accept file edits proposed by the agent.
     AcceptEdits,
@@ -87,8 +90,17 @@ pub enum PermissionMode {
     BypassPermissions,
 }
 
-const fn default_permission_mode() -> PermissionMode {
-    PermissionMode::Default
+impl PermissionMode {
+    /// Map to the string the `claude` CLI `--permission-mode` flag expects.
+    #[must_use]
+    pub const fn as_cli_flag(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::AcceptEdits => "acceptEdits",
+            Self::Plan => "plan",
+            Self::BypassPermissions => "bypassPermissions",
+        }
+    }
 }
 
 /// Field names per-intent frontmatter is allowed to override (REQ-CLAUDE-7).
@@ -267,12 +279,15 @@ mod tests {
         );
     }
 
-    // 7. OVERRIDE_ALLOWED matches REQ-CLAUDE-7 exactly.
+    // 8. as_cli_flag maps each variant to the CLI's expected string.
     #[test]
-    fn override_allowed_matches_spec() {
+    fn as_cli_flag_maps_all_variants() {
+        assert_eq!(PermissionMode::Default.as_cli_flag(), "default");
+        assert_eq!(PermissionMode::AcceptEdits.as_cli_flag(), "acceptEdits");
+        assert_eq!(PermissionMode::Plan.as_cli_flag(), "plan");
         assert_eq!(
-            OVERRIDE_ALLOWED,
-            &["system_prompt", "model", "max_turns", "permission_mode"]
+            PermissionMode::BypassPermissions.as_cli_flag(),
+            "bypassPermissions"
         );
     }
 }

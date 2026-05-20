@@ -1,0 +1,8 @@
+# cargo-audit configuration.
+#
+# Advisories listed here are acknowledged suppressions with documented rationale.
+# Each entry must name the advisory ID, the crate, and the reason it is safe to
+# suppress. Do not add entries without a clear rationale.
+
+[advisories]
+ignore = []

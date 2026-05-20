@@ -1,19 +1,16 @@
 //! The `claude-sdk` selector backend (REQ-CLAUDE-1).
 //!
-//! Wraps `claude-agent-sdk-rs` so the runner can dispatch intents to the Claude
-//! agent CLI as a backend. The submodules split up by concern: [`config`] for
-//! the typed config block and its JSON Schema, [`factory`] for the CLI probe,
-//! [`runner`] for the per-intent lifecycle, [`mapper`] for SDK-message-to-turn
-//! translation, and [`error`] for classification + secret redaction.
+//! Spawns the `claude` CLI directly as a subprocess communicating over
+//! stdin/stdout in JSONL format. The submodules split up by concern: [`config`]
+//! for the typed config block and its JSON Schema, [`factory`] for the CLI
+//! probe, [`runner`] for the per-intent lifecycle, [`mapper`] for JSONL-event-
+//! to-turn translation, and [`error`] for classification + secret redaction.
 //!
 //! ## Hard-abort cleanup caveat (REQ-CLAUDE-14a)
 //!
-//! When the runner enforces the global cancellation deadline by aborting the
-//! task at its current await point, `Drop` on internal SDK clients MAY not run.
-//! The launched `claude` subprocess can be left orphaned in that case. Operators
-//! observing such processes should reap them via OS tools. Backend code is
-//! structured so that `interrupt()` reliably finishes within the configured
-//! grace; the hard-abort path is the safety net, not the primary teardown.
+//! When the runner enforces the global cancellation deadline by killing the
+//! subprocess, the launched `claude` process may briefly persist as a zombie.
+//! Operators observing such processes should reap them via OS tools.
 
 pub mod config;
 pub mod error;
@@ -29,14 +26,11 @@ pub use config::{schema as config_schema, ClaudeBackendConfig, PermissionMode, O
 
 /// One backend instance per intent directory (REQ-BACKEND-16, REQ-CLAUDE-11).
 ///
-/// The instance carries operator-supplied config plus the resolved CLI binary
-/// metadata captured at factory time. It does NOT hold a `ClaudeClient`: per
-/// REQ-CLAUDE-11 the client is built per-`run` and dropped at end-of-run, so no
-/// per-run state lives on the struct itself. The `Backend` impl lives in
-/// [`runner`].
+/// Carries the resolved CLI binary path and version string captured at factory
+/// time. Per REQ-CLAUDE-11 the subprocess is spawned per-`run` and reaped at
+/// end-of-run; no per-run state lives on the struct itself. The `Backend` impl
+/// lives in [`runner`].
 pub struct ClaudeBackend {
-    /// Operator-supplied configuration after schema validation.
-    pub config: ClaudeBackendConfig,
     /// Resolved path to the `claude` CLI binary, captured by the factory
     /// (REQ-CLAUDE-4).
     pub cli_path: PathBuf,

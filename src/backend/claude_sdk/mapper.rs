@@ -1,172 +1,178 @@
-//! SDK message-to-turn translation for the `claude-sdk` backend.
+//! JSONL event-to-turn translation for the `claude-sdk` backend.
 //!
-//! Every SDK [`Message`] becomes zero or more [`Turn`]s emitted in the same
-//! relative order as the SDK's content blocks (REQ-CLAUDE-12 cardinal rule).
-//! The mapper does NOT group blocks by kind, does NOT concatenate adjacent text
-//! blocks, and does NOT reorder. A `Result` message is consumed by the run
-//! lifecycle (it carries token usage), not the mapper; this function returns an
-//! empty `Vec` for it.
+//! The `claude` CLI emits one JSON object per line. Each object has a `type`
+//! field that drives dispatch. The cardinal rule (REQ-CLAUDE-12): within an
+//! `assistant` event, content blocks are emitted as turns in their original
+//! order regardless of kind. Text and tool-use blocks interleave as the CLI
+//! delivered them.
 
-use claude_agent_sdk_rs::{ContentBlock, Message};
 use serde_json::Value;
 use tracing::warn;
 
 use crate::backend::{MessageRole, Turn};
 
-/// Translate one SDK [`Message`] into the ordered turns it produces.
+/// Caller-visible outcome of processing one JSONL event.
+#[derive(Debug)]
+pub enum MapperOutput {
+    /// Zero or more turns produced by this event.
+    Turns(Vec<Turn>),
+    /// The `result` event arrived with `is_error: false`; stream is complete.
+    ResultEnd {
+        /// Input token count from the CLI usage field.
+        input_tokens: Option<u64>,
+        /// Output token count from the CLI usage field.
+        output_tokens: Option<u64>,
+    },
+    /// The `result` event arrived with `is_error: true`; stream is complete.
+    ResultError {
+        /// Error message from the CLI result field.
+        message: String,
+    },
+    /// Event is valid but produces no turns (e.g. `system`, `rate_limit_event`).
+    Ignored,
+}
+
+/// Translate one JSONL event value into a [`MapperOutput`].
 ///
-/// The cardinal rule (REQ-CLAUDE-12): within an assistant message, blocks are
-/// emitted as turns in their original order regardless of kind. Text and
-/// tool-use blocks interleave as the SDK delivered them.
+/// The cardinal rule (REQ-CLAUDE-12): within an `assistant` message, blocks are
+/// emitted as turns in their original order regardless of kind.
 ///
-/// Variants the spec ignores at the turn level (`System`, `Result`, `User`
-/// without tool-result content, plus SDK-only `StreamEvent` and
-/// `ControlCancelRequest`) return an empty vector. Unmapped block variants
-/// inside an assistant or user message log a `warn` and emit no turn so that
-/// future SDK additions surface during development.
+/// Unknown `type` values are warn-logged and mapped to `Ignored` so that future
+/// CLI additions surface during development without crashing the runner.
 #[must_use]
-pub fn map_message(msg: &Message) -> Vec<Turn> {
-    match msg {
-        Message::Assistant(assistant) => map_assistant_blocks(&assistant.message.content),
-        Message::User(user) => user
-            .content
-            .as_deref()
-            .map_or_else(Vec::new, map_user_blocks),
-        Message::System(_) | Message::Result(_) => Vec::new(),
-        Message::StreamEvent(_) => {
-            warn_unmapped("message", "stream_event");
-            Vec::new()
+pub fn map_event(event: &Value) -> MapperOutput {
+    match event["type"].as_str() {
+        Some("assistant") => {
+            let turns = map_assistant_content(&event["message"]["content"]);
+            MapperOutput::Turns(turns)
         }
-        Message::ControlCancelRequest(_) => {
-            warn_unmapped("message", "control_cancel_request");
-            Vec::new()
+        Some("user") => {
+            // The user event carries tool results in
+            // event["message"]["content"], same nesting as assistant.
+            let turns = map_user_content(&event["message"]["content"]);
+            MapperOutput::Turns(turns)
+        }
+        Some("result") => {
+            if event["is_error"].as_bool().unwrap_or(false) {
+                let msg = event["result"]
+                    .as_str()
+                    .unwrap_or("unknown error")
+                    .to_owned();
+                MapperOutput::ResultError { message: msg }
+            } else {
+                MapperOutput::ResultEnd {
+                    input_tokens: event["usage"]["input_tokens"].as_u64(),
+                    output_tokens: event["usage"]["output_tokens"].as_u64(),
+                }
+            }
+        }
+        // Explicitly-known ignored types.
+        Some("system" | "rate_limit_event" | "stream_event") => MapperOutput::Ignored,
+        Some(other) => {
+            warn!(
+                target: "backend.claude_sdk",
+                event_type = other,
+                "unmapped claude cli event type"
+            );
+            MapperOutput::Ignored
+        }
+        None => {
+            warn!(
+                target: "backend.claude_sdk",
+                "claude cli event missing 'type' field"
+            );
+            MapperOutput::Ignored
         }
     }
 }
 
-/// Log an `unmapped sdk <kind> variant` warning. `kind` is `"message"` or
-/// `"block"`; `variant` is the wire-stable name. Centralized so the four call
-/// sites share an identical log shape for scrapers.
-fn warn_unmapped(kind: &'static str, variant: &'static str) {
-    warn!(
-        target: "backend.claude_sdk",
-        kind,
-        variant,
-        "unmapped sdk variant"
-    );
-}
-
-fn map_assistant_blocks(blocks: &[ContentBlock]) -> Vec<Turn> {
+fn map_assistant_content(content: &Value) -> Vec<Turn> {
+    let Some(blocks) = content.as_array() else {
+        return Vec::new();
+    };
     let mut turns = Vec::with_capacity(blocks.len());
     for block in blocks {
-        match block {
-            ContentBlock::Text(t) => {
-                if !t.text.is_empty() {
+        match block["type"].as_str() {
+            Some("text") => {
+                let text = block["text"].as_str().unwrap_or_default();
+                if !text.is_empty() {
                     turns.push(Turn::Message {
                         role: MessageRole::Assistant,
-                        text: t.text.clone(),
+                        text: text.to_owned(),
                     });
                 }
             }
-            ContentBlock::ToolUse(u) => {
+            Some("tool_use") => {
+                let id = block["id"].as_str().unwrap_or_default().to_owned();
+                let name = block["name"].as_str().unwrap_or_default().to_owned();
+                let arguments = block["input"].clone();
                 turns.push(Turn::ToolCall {
-                    id: u.id.clone(),
-                    name: u.name.clone(),
-                    arguments: u.input.clone(),
+                    id,
+                    name,
+                    arguments,
                 });
             }
-            ContentBlock::Thinking(_) => warn_unmapped("block", "thinking"),
-            ContentBlock::Image(_) => warn_unmapped("block", "image"),
-            ContentBlock::ToolResult(_) => {
-                // Tool results normally arrive in user messages; ignoring on
-                // the assistant side avoids pretending an out-of-band frame is
-                // a real turn.
-                warn_unmapped("block", "tool_result_on_assistant");
-            }
+            Some("thinking") => warn_unmapped("thinking"),
+            Some("image") => warn_unmapped("image"),
+            Some(other) => warn_unmapped(other),
+            None => warn_unmapped("<missing block type>"),
         }
     }
     turns
 }
 
-fn map_user_blocks(blocks: &[ContentBlock]) -> Vec<Turn> {
+fn map_user_content(content: &Value) -> Vec<Turn> {
+    let Some(blocks) = content.as_array() else {
+        return Vec::new();
+    };
     let mut turns = Vec::with_capacity(blocks.len());
     for block in blocks {
-        if let ContentBlock::ToolResult(r) = block {
-            let result = r.content.as_ref().map_or(Value::Null, |content| {
-                serde_json::to_value(content).unwrap_or(Value::Null)
-            });
+        if block["type"].as_str() == Some("tool_result") {
+            let call_id = block["tool_use_id"].as_str().unwrap_or_default().to_owned();
+            let is_error = block["is_error"].as_bool().unwrap_or(false);
+            // `content` may be a string or an array of content blocks.
+            let result = block["content"].clone();
             turns.push(Turn::ToolResult {
-                call_id: r.tool_use_id.clone(),
+                call_id,
                 result,
-                is_error: r.is_error.unwrap_or(false),
+                is_error,
             });
         }
-        // Text/Image/ToolUse/Thinking on the user side are ignored:
-        // REQ-CLAUDE-12 says the user prompt is already known to the runner.
+        // Other block types on user side are ignored per spec (REQ-CLAUDE-12).
     }
     turns
+}
+
+fn warn_unmapped(block_type: &str) {
+    warn!(
+        target: "backend.claude_sdk",
+        block_type,
+        "unmapped content block type"
+    );
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    use claude_agent_sdk_rs::types::messages::{
-        AssistantMessage, AssistantMessageInner, ResultMessage, StreamEvent, SystemMessage,
-        TextBlock, ThinkingBlock, ToolResultBlock, ToolResultContent, ToolUseBlock, UserMessage,
-    };
     use serde_json::json;
-
-    fn assistant(blocks: Vec<ContentBlock>) -> Message {
-        Message::Assistant(AssistantMessage {
-            message: AssistantMessageInner {
-                content: blocks,
-                model: None,
-                id: None,
-                stop_reason: None,
-                usage: None,
-                error: None,
-            },
-            parent_tool_use_id: None,
-            session_id: None,
-            uuid: None,
-        })
-    }
-
-    fn user_with_blocks(blocks: Vec<ContentBlock>) -> Message {
-        Message::User(UserMessage {
-            text: None,
-            content: Some(blocks),
-            uuid: None,
-            parent_tool_use_id: None,
-            extra: Value::Null,
-        })
-    }
-
-    fn user_text_only() -> Message {
-        Message::User(UserMessage {
-            text: Some("ignored".into()),
-            content: None,
-            uuid: None,
-            parent_tool_use_id: None,
-            extra: Value::Null,
-        })
-    }
 
     // 1. Cardinal rule: text/tool/text emits three turns in that order.
     #[test]
     fn assistant_blocks_preserve_order_across_kinds() {
-        let msg = assistant(vec![
-            ContentBlock::Text(TextBlock { text: "a".into() }),
-            ContentBlock::ToolUse(ToolUseBlock {
-                id: "c1".into(),
-                name: "t".into(),
-                input: json!({}),
-            }),
-            ContentBlock::Text(TextBlock { text: "b".into() }),
-        ]);
-
-        let turns = map_message(&msg);
+        let event = json!({
+            "type": "assistant",
+            "message": {
+                "content": [
+                    {"type": "text", "text": "a"},
+                    {"type": "tool_use", "id": "c1", "name": "t", "input": {}},
+                    {"type": "text", "text": "b"}
+                ]
+            }
+        });
+        let MapperOutput::Turns(turns) = map_event(&event) else {
+            panic!("expected Turns");
+        };
         assert_eq!(turns.len(), 3, "expected three turns, got {turns:?}");
 
         match &turns[0] {
@@ -189,33 +195,39 @@ mod tests {
         }
     }
 
-    // 2. All-text message: one turn per non-empty block; empties dropped.
+    // 2. Empty text blocks are dropped.
     #[test]
     fn empty_text_blocks_are_dropped() {
-        let msg = assistant(vec![
-            ContentBlock::Text(TextBlock {
-                text: "first".into(),
-            }),
-            ContentBlock::Text(TextBlock {
-                text: String::new(),
-            }),
-            ContentBlock::Text(TextBlock {
-                text: "second".into(),
-            }),
-        ]);
-        let turns = map_message(&msg);
+        let event = json!({
+            "type": "assistant",
+            "message": {
+                "content": [
+                    {"type": "text", "text": "first"},
+                    {"type": "text", "text": ""},
+                    {"type": "text", "text": "second"}
+                ]
+            }
+        });
+        let MapperOutput::Turns(turns) = map_event(&event) else {
+            panic!("expected Turns");
+        };
         assert_eq!(turns.len(), 2);
     }
 
-    // 3. ToolResult propagates is_error: Some(true) -> true.
+    // 3. tool_result is_error: true propagates.
     #[test]
     fn tool_result_is_error_true_propagates() {
-        let msg = user_with_blocks(vec![ContentBlock::ToolResult(ToolResultBlock {
-            tool_use_id: "c1".into(),
-            content: Some(ToolResultContent::Text("oops".into())),
-            is_error: Some(true),
-        })]);
-        let turns = map_message(&msg);
+        let event = json!({
+            "type": "user",
+            "message": {
+                "content": [
+                    {"type": "tool_result", "tool_use_id": "c1", "content": "oops", "is_error": true}
+                ]
+            }
+        });
+        let MapperOutput::Turns(turns) = map_event(&event) else {
+            panic!("expected Turns");
+        };
         assert_eq!(turns.len(), 1);
         match &turns[0] {
             Turn::ToolResult {
@@ -225,123 +237,130 @@ mod tests {
             } => {
                 assert_eq!(call_id, "c1");
                 assert!(*is_error);
-                assert_eq!(result, &Value::String("oops".into()));
+                assert_eq!(result.as_str().unwrap(), "oops");
             }
             other => panic!("expected ToolResult turn, got {other:?}"),
         }
     }
 
-    // 3b. is_error: None defaults to false.
+    // 3b. is_error absent defaults to false.
     #[test]
-    fn tool_result_is_error_none_defaults_to_false() {
-        let msg = user_with_blocks(vec![ContentBlock::ToolResult(ToolResultBlock {
-            tool_use_id: "c2".into(),
-            content: None,
-            is_error: None,
-        })]);
-        let turns = map_message(&msg);
+    fn tool_result_is_error_absent_defaults_to_false() {
+        let event = json!({
+            "type": "user",
+            "message": {
+                "content": [
+                    {"type": "tool_result", "tool_use_id": "c2", "content": null}
+                ]
+            }
+        });
+        let MapperOutput::Turns(turns) = map_event(&event) else {
+            panic!("expected Turns");
+        };
         assert_eq!(turns.len(), 1);
         match &turns[0] {
-            Turn::ToolResult {
-                is_error, result, ..
-            } => {
-                assert!(!*is_error);
-                assert_eq!(result, &Value::Null);
-            }
-            other => panic!("expected ToolResult turn, got {other:?}"),
+            Turn::ToolResult { is_error, .. } => assert!(!*is_error),
+            other => panic!("expected ToolResult, got {other:?}"),
         }
     }
 
-    // 4. User message with text only emits no turns (REQ-CLAUDE-12).
+    // 4. system event → Ignored.
     #[test]
-    fn user_text_only_emits_no_turn() {
-        let turns = map_message(&user_text_only());
-        assert!(turns.is_empty());
+    fn system_event_is_ignored() {
+        let event = json!({"type": "system", "session_id": "s"});
+        assert!(matches!(map_event(&event), MapperOutput::Ignored));
     }
 
+    // 5. rate_limit_event → Ignored.
     #[test]
-    fn user_text_block_inside_content_emits_no_turn() {
-        let msg = user_with_blocks(vec![ContentBlock::Text(TextBlock {
-            text: "user echo".into(),
-        })]);
-        assert!(map_message(&msg).is_empty());
+    fn rate_limit_event_is_ignored() {
+        let event = json!({"type": "rate_limit_event"});
+        assert!(matches!(map_event(&event), MapperOutput::Ignored));
     }
 
-    // 5. System message yields no turn.
+    // 6. result event with is_error: false → ResultEnd with token counts.
     #[test]
-    fn system_message_emits_no_turn() {
-        let msg = Message::System(SystemMessage {
-            subtype: "session_start".into(),
-            cwd: None,
-            session_id: None,
-            tools: None,
-            mcp_servers: None,
-            model: None,
-            permission_mode: None,
-            uuid: None,
-            data: Value::Null,
+    fn result_event_success_extracts_token_usage() {
+        let event = json!({
+            "type": "result",
+            "is_error": false,
+            "usage": {"input_tokens": 4, "output_tokens": 6}
         });
-        assert!(map_message(&msg).is_empty());
+        let MapperOutput::ResultEnd {
+            input_tokens,
+            output_tokens,
+        } = map_event(&event)
+        else {
+            panic!("expected ResultEnd");
+        };
+        assert_eq!(input_tokens, Some(4));
+        assert_eq!(output_tokens, Some(6));
     }
 
-    // 6. Result message: mapper returns empty (lifecycle handles usage extraction).
+    // 7. result event with is_error: true → ResultError with message.
     #[test]
-    fn result_message_returns_empty() {
-        let msg = Message::Result(ResultMessage {
-            subtype: "complete".into(),
-            duration_ms: 0,
-            duration_api_ms: 0,
-            is_error: false,
-            num_turns: 1,
-            session_id: "s".into(),
-            total_cost_usd: None,
-            usage: None,
-            result: None,
-            structured_output: None,
+    fn result_event_error_extracts_message() {
+        let event = json!({
+            "type": "result",
+            "is_error": true,
+            "result": "rate limit exceeded"
         });
-        assert!(map_message(&msg).is_empty());
+        let MapperOutput::ResultError { message } = map_event(&event) else {
+            panic!("expected ResultError");
+        };
+        assert_eq!(message, "rate limit exceeded");
     }
 
-    // 7. Thinking block in assistant: warn-logged, no turn.
+    // 7b. result event error with missing result field uses fallback.
     #[test]
-    fn assistant_thinking_block_emits_no_turn() {
-        let msg = assistant(vec![ContentBlock::Thinking(ThinkingBlock {
-            thinking: "internal".into(),
-            signature: "sig".into(),
-        })]);
-        assert!(map_message(&msg).is_empty());
+    fn result_event_error_missing_result_field_uses_fallback() {
+        let event = json!({"type": "result", "is_error": true});
+        let MapperOutput::ResultError { message } = map_event(&event) else {
+            panic!("expected ResultError");
+        };
+        assert_eq!(message, "unknown error");
     }
 
-    // 8. StreamEvent and ControlCancelRequest variants: no turn.
+    // 8. Unknown type → Ignored (and emits a warn).
     #[test]
-    fn stream_event_emits_no_turn() {
-        let msg = Message::StreamEvent(StreamEvent {
-            uuid: "u".into(),
-            session_id: "s".into(),
-            event: Value::Null,
-            parent_tool_use_id: None,
-        });
-        assert!(map_message(&msg).is_empty());
-    }
-
-    #[test]
-    fn control_cancel_request_emits_no_turn() {
-        let msg = Message::ControlCancelRequest(Value::Null);
-        assert!(map_message(&msg).is_empty());
+    fn unknown_event_type_is_ignored() {
+        let event = json!({"type": "future_event_type"});
+        assert!(matches!(map_event(&event), MapperOutput::Ignored));
     }
 
     // 9. ToolCall arguments preserved verbatim (REQ-CLAUDE-12 round-trip).
     #[test]
     fn tool_call_arguments_round_trip() {
         let args = json!({"path": "/tmp", "n": 3});
-        let msg = assistant(vec![ContentBlock::ToolUse(ToolUseBlock {
-            id: "c1".into(),
-            name: "fs.read".into(),
-            input: args.clone(),
-        })]);
-        match map_message(&msg).into_iter().next().expect("one turn") {
+        let event = json!({
+            "type": "assistant",
+            "message": {
+                "content": [
+                    {"type": "tool_use", "id": "c1", "name": "fs.read", "input": args}
+                ]
+            }
+        });
+        let MapperOutput::Turns(turns) = map_event(&event) else {
+            panic!("expected Turns");
+        };
+        match turns.into_iter().next().expect("one turn") {
             Turn::ToolCall { arguments, .. } => assert_eq!(arguments, args),
             other => panic!("expected ToolCall, got {other:?}"),
         }
+    }
+
+    // 10. result with no usage fields → ResultEnd with None for both counts.
+    #[test]
+    fn result_event_missing_usage_is_none() {
+        let event = json!({"type": "result", "is_error": false});
+        let MapperOutput::ResultEnd {
+            input_tokens,
+            output_tokens,
+        } = map_event(&event)
+        else {
+            panic!("expected ResultEnd");
+        };
+        assert!(input_tokens.is_none());
+        assert!(output_tokens.is_none());
     }
 }

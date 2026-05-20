@@ -50,10 +50,6 @@ serde_path_to_error = "0.1"
 # `notify` has had API churn across major versions; pin the major to a known-good
 # release (currently 8.x) and bump deliberately rather than accepting a wildcard.
 notify = "8"
-# Pinned exact (=0.6.4): supply-chain audit (`.lore/work/audits/claude-sdk-backend.md`)
-# requires manual review on bump. The crate uses Rust edition 2024 (rust-version 1.90),
-# which our stable toolchain (>=1.90) satisfies.
-claude-agent-sdk-rs = "=0.6.4"
 # Locates the `claude` CLI binary at factory-time (REQ-CLAUDE-4). Major-pinned
 # because `which`'s API surface has churned across majors; bump deliberately.
 which = "7"
@@ -67,11 +63,7 @@ tempfile = "3"
 # Property-based testing for the env-interpolation state machine
 # (REQ-CONFIG-17). Pinned to the 1.x major; bump deliberately.
 proptest = "1"
-# `anyhow` is needed to construct `ClaudeError::Other(anyhow::Error)` values
-# in error-classification tests. The SDK's public surface uses `anyhow` as the
-# Other variant carrier; tests must mirror it.
-anyhow = "1"
-# Used in the runner's FakeClaudeRunner test harness to script async streams.
+# Used in the runner's FakeClaudeTransport test harness to script async streams.
 async-stream = "0.3"
 
 [features]
