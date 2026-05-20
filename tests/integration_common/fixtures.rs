@@ -139,26 +139,35 @@ impl ConfigBuilder {
         let state_db_path = temp.path().join("state.sqlite");
         let config_path = temp.path().join("config.toml");
 
-        let mut dir_paths: Vec<(String, PathBuf, PathBuf)> = Vec::with_capacity(self.dirs.len());
+        let mut dir_paths: Vec<(String, PathBuf, PathBuf, PathBuf)> = Vec::with_capacity(self.dirs.len());
         for spec in &self.dirs {
             let intent_dir = temp.path().join(&spec.name).join("intents");
             let response_dir = temp.path().join(&spec.name).join("responses");
+            let workspace_dir = temp.path().join(&spec.name).join("workspace");
             std::fs::create_dir_all(&intent_dir).expect("create intent dir");
             std::fs::create_dir_all(&response_dir).expect("create response dir");
-            dir_paths.push((spec.name.clone(), intent_dir, response_dir));
+            std::fs::create_dir_all(&workspace_dir).expect("create workspace dir");
+            dir_paths.push((spec.name.clone(), intent_dir, response_dir, workspace_dir));
         }
         let toml = render_config_toml(
             &state_db_path,
             self.cancellation_deadline_secs,
-            self.dirs
+            dir_paths
                 .iter()
-                .zip(dir_paths.iter())
-                .map(|(spec, paths)| RenderedDir {
-                    name: &spec.name,
-                    intent_dir: &paths.1,
-                    response_dir: &paths.2,
-                    backend: &spec.backend,
-                    backend_config_toml: &spec.backend_config_toml,
+                .map(|(name, intent_dir, response_dir, workspace_dir)| {
+                    let spec = self
+                        .dirs
+                        .iter()
+                        .find(|s| s.name == *name)
+                        .expect("name matches");
+                    RenderedDir {
+                        name,
+                        intent_dir,
+                        response_dir,
+                        workspace_dir,
+                        backend: &spec.backend,
+                        backend_config_toml: &spec.backend_config_toml,
+                    }
                 }),
         );
         write_config(&config_path, &toml);
@@ -167,7 +176,10 @@ impl ConfigBuilder {
             temp,
             config_path,
             state_db_path,
-            dirs: dir_paths,
+            dirs: dir_paths
+                .into_iter()
+                .map(|(n, i, r, _w)| (n, i, r))
+                .collect(),
         }
     }
 }
@@ -178,6 +190,7 @@ pub struct RenderedDir<'a> {
     pub name: &'a str,
     pub intent_dir: &'a Path,
     pub response_dir: &'a Path,
+    pub workspace_dir: &'a Path,
     pub backend: &'a str,
     pub backend_config_toml: &'a str,
 }
@@ -210,6 +223,11 @@ pub fn render_config_toml<'a>(
             out,
             "response_dir = {:?}",
             d.response_dir.display().to_string(),
+        );
+        let _ = writeln!(
+            out,
+            "workspace_dir = {:?}",
+            d.workspace_dir.display().to_string(),
         );
         let _ = writeln!(out, "backend = {:?}", d.backend);
         let _ = writeln!(out, "backend_config = {}", d.backend_config_toml);

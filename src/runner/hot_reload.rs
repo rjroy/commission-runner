@@ -489,6 +489,7 @@ mod tests {
             writeln!(s, "name = {name:?}").expect("fmt");
             writeln!(s, "intent_dir = {intent:?}").expect("fmt");
             writeln!(s, "response_dir = {response:?}").expect("fmt");
+            writeln!(s, "workspace_dir = {intent:?}").expect("fmt");
             writeln!(s, "backend = {backend:?}").expect("fmt");
             s.push_str("[intent_dirs.backend_config]\n");
             s.push_str("model = \"opus\"\n\n");
@@ -501,6 +502,7 @@ mod tests {
             name: name.to_string(),
             intent_dir: intent.to_path_buf(),
             response_dir: response.to_path_buf(),
+            workspace_dir: intent.to_path_buf(),
             backend: "fake".to_string(),
             backend_config: json!({"model": "opus"}),
         }
@@ -829,6 +831,7 @@ mod tests {
         s.push_str("name = \"a\"\n");
         writeln!(s, "intent_dir = {intent_s:?}").expect("fmt");
         writeln!(s, "response_dir = {response_s:?}").expect("fmt");
+        writeln!(s, "workspace_dir = {intent_s:?}").expect("fmt");
         s.push_str("backend = \"fake\"\n");
         s.push_str("[intent_dirs.backend_config]\n");
         writeln!(s, "model = {model:?}").expect("fmt");

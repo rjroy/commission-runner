@@ -43,14 +43,16 @@ fn build_toml(
 ) -> String {
     // Resolve intent/response paths and create the directories. `render_config_toml`
     // borrows the paths, so we have to materialise them up front.
-    let resolved: Vec<(String, std::path::PathBuf, std::path::PathBuf, String)> = dirs
+    let resolved: Vec<(String, std::path::PathBuf, std::path::PathBuf, std::path::PathBuf, String)> = dirs
         .iter()
         .map(|(name, backend)| {
             let intent = temp_root.join(name).join("intents");
             let resp = temp_root.join(name).join("responses");
+            let workspace = temp_root.join(name).join("workspace");
             std::fs::create_dir_all(&intent).expect("create intent dir");
             std::fs::create_dir_all(&resp).expect("create response dir");
-            ((*name).to_string(), intent, resp, (*backend).to_string())
+            std::fs::create_dir_all(&workspace).expect("create workspace dir");
+            ((*name).to_string(), intent, resp, workspace, (*backend).to_string())
         })
         .collect();
 
@@ -59,10 +61,11 @@ fn build_toml(
         5,
         resolved
             .iter()
-            .map(|(name, intent, resp, backend)| RenderedDir {
+            .map(|(name, intent, resp, workspace, backend)| RenderedDir {
                 name,
                 intent_dir: intent,
                 response_dir: resp,
+                workspace_dir: workspace,
                 backend,
                 backend_config_toml: "{}",
             }),

@@ -95,8 +95,10 @@ fn load_resolved_with_secret() -> (TempDir, ResolvedConfig) {
     let tmp = TempDir::new().expect("tempdir");
     let intents = tmp.path().join("intents");
     let responses = tmp.path().join("responses");
+    let workspace = tmp.path().join("workspace");
     std::fs::create_dir_all(&intents).expect("intents");
     std::fs::create_dir_all(&responses).expect("responses");
+    std::fs::create_dir_all(&workspace).expect("workspace");
 
     let body = format!(
         "schema_version = 1\n\
@@ -104,10 +106,12 @@ fn load_resolved_with_secret() -> (TempDir, ResolvedConfig) {
          name = \"alpha\"\n\
          intent_dir = \"{i}\"\n\
          response_dir = \"{r}\"\n\
+         workspace_dir = \"{w}\"\n\
          backend = \"fake\"\n\
          backend_config = {{ model = \"opus\", api_key = \"${{SECRET}}\" }}\n",
         i = intents.display(),
         r = responses.display(),
+        w = workspace.display(),
     );
     let path = write_config(tmp.path(), &body);
 
@@ -301,8 +305,10 @@ fn debug_walk_redacts_deeply_nested_array_string_via_load_pipeline() {
     let tmp = TempDir::new().expect("tempdir");
     let intents = tmp.path().join("intents");
     let responses = tmp.path().join("responses");
+    let workspace = tmp.path().join("workspace");
     std::fs::create_dir_all(&intents).expect("intents");
     std::fs::create_dir_all(&responses).expect("responses");
+    std::fs::create_dir_all(&workspace).expect("workspace");
 
     // Dedicated registry: schema permits `tokens` as an array of strings so
     // the secret can land at `tokens[2]`.
@@ -327,10 +333,12 @@ fn debug_walk_redacts_deeply_nested_array_string_via_load_pipeline() {
          name = \"alpha\"\n\
          intent_dir = \"{i}\"\n\
          response_dir = \"{r}\"\n\
+         workspace_dir = \"{w}\"\n\
          backend = \"fake\"\n\
          backend_config = {{ model = \"opus\", tokens = [\"plain-1\", \"plain-2\", \"${{SECRET}}\", \"plain-3\"] }}\n",
         i = intents.display(),
         r = responses.display(),
+        w = workspace.display(),
     );
     let path = write_config(tmp.path(), &body);
 

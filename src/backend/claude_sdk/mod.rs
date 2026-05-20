@@ -129,7 +129,6 @@ mod tests {
         register(&mut r).expect("register");
 
         let cfg = serde_json::json!({
-            "workspace_dir": workspace.path().to_string_lossy(),
             "claude_cli_path": cli.to_string_lossy(),
         });
 
@@ -143,17 +142,17 @@ mod tests {
             dir_name: "test".into(),
             body: "hello".into(),
             frontmatter: serde_json::json!({}),
-            // Deliberately invalid: resolved_config is missing workspace_dir,
-            // which the typed deserialize at the lifecycle boundary catches.
-            resolved_config: serde_json::json!({}),
-            workspace_dir: tempdir.path().to_path_buf(),
+            // Deliberately invalid: `max_turns` is a string instead of u32
+            // so deserialization fails at the lifecycle boundary.
+            resolved_config: serde_json::json!({"max_turns": "not_a_number"}),
+            workspace_dir: workspace.path().to_path_buf(),
             cancellation_deadline: Duration::from_secs(1),
         };
         let (sink, _rx) = TurnSink::new(TurnSink::DEFAULT_CAPACITY);
         let err = backend
             .run(&intent, CancellationToken::new(), sink)
             .await
-            .expect_err("missing workspace_dir must error");
+            .expect_err("invalid max_turns must error");
         assert_eq!(err.code, BackendErrorCode::Internal);
         assert!(
             err.message.contains("resolved_config deserialize"),

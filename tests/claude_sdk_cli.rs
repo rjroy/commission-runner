@@ -100,6 +100,7 @@ async fn claude_sdk_real_cli_round_trip() {
         body: "ping".into(),
         frontmatter: json!({}),
         resolved_config,
+        workspace_dir: workspace.path().to_path_buf(),
         cancellation_deadline: Duration::from_secs(45),
     };
 

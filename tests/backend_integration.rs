@@ -35,6 +35,7 @@ fn make_intent(resolved_config: Value, frontmatter: Value) -> ResolvedIntent {
         body: "test body".into(),
         frontmatter,
         resolved_config,
+        workspace_dir: std::env::temp_dir().join("integration-test"),
         cancellation_deadline: Duration::from_secs(5),
     }
 }

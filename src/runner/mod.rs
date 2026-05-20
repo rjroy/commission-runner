@@ -561,6 +561,7 @@ mod tests {
                 name: "alpha".to_string(),
                 intent_dir: intent_dir.clone(),
                 response_dir: response_dir.clone(),
+                workspace_dir: temp.path().to_path_buf(),
                 backend: "fake".to_string(),
                 backend_config: json!({}),
             }],
