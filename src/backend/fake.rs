@@ -192,9 +192,9 @@ mod tests {
     use super::*;
 
     use std::panic::AssertUnwindSafe;
-    use std::sync::Arc;
     use std::path::PathBuf;
-use std::time::Duration;
+    use std::sync::Arc;
+    use std::time::Duration;
 
     use tokio::time::timeout;
 

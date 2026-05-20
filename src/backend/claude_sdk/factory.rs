@@ -213,8 +213,6 @@ fn truncate_stderr(s: &str) -> String {
     out
 }
 
-
-
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -171,8 +171,8 @@ mod tests {
     // 1. Minimal config deserializes with all optional fields absent.
     #[test]
     fn minimal_config_deserializes() {
-        let cfg: PiRpcBackendConfig = serde_json::from_str(r#"{}"#)
-            .expect("minimal config deserializes");
+        let cfg: PiRpcBackendConfig =
+            serde_json::from_str(r"{}").expect("minimal config deserializes");
         assert!(!cfg.no_context_files);
         assert!(cfg.model.is_none());
         assert!(cfg.provider.is_none());
@@ -197,9 +197,7 @@ mod tests {
     // 3. Invalid ThinkingLevel value fails to deserialize.
     #[test]
     fn schema_rejects_invalid_thinking() {
-        let result = serde_json::from_str::<PiRpcBackendConfig>(
-            r#"{"thinking": "bogus"}"#,
-        );
+        let result = serde_json::from_str::<PiRpcBackendConfig>(r#"{"thinking": "bogus"}"#);
         assert!(
             result.is_err(),
             "unrecognised thinking value must fail deserialization"
@@ -233,8 +231,7 @@ mod tests {
     // 5. no_context_files defaults to false when omitted.
     #[test]
     fn no_context_files_defaults_false() {
-        let cfg: PiRpcBackendConfig =
-            serde_json::from_str(r#"{}"#).expect("deserializes");
+        let cfg: PiRpcBackendConfig = serde_json::from_str(r"{}").expect("deserializes");
         assert!(!cfg.no_context_files);
     }
 

@@ -469,10 +469,7 @@ mod tests {
         let r = full_registry();
         let out = render(&r, Some("pi-rpc"));
         // pi_cli_path is a pi-rpc-specific field (not in claude-sdk schema).
-        assert!(
-            out.contains("pi_cli_path"),
-            "must include pi-rpc field"
-        );
+        assert!(out.contains("pi_cli_path"), "must include pi-rpc field");
         // permission_mode is a claude-sdk-specific field (not in pi-rpc schema).
         assert!(
             !out.contains("permission_mode"),

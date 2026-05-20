@@ -139,7 +139,8 @@ impl ConfigBuilder {
         let state_db_path = temp.path().join("state.sqlite");
         let config_path = temp.path().join("config.toml");
 
-        let mut dir_paths: Vec<(String, PathBuf, PathBuf, PathBuf)> = Vec::with_capacity(self.dirs.len());
+        let mut dir_paths: Vec<(String, PathBuf, PathBuf, PathBuf)> =
+            Vec::with_capacity(self.dirs.len());
         for spec in &self.dirs {
             let intent_dir = temp.path().join(&spec.name).join("intents");
             let response_dir = temp.path().join(&spec.name).join("responses");

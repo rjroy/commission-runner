@@ -675,13 +675,13 @@ where
             &mut redacted,
         )?;
         intent_dirs.push(parse::RawIntentDir {
-                name,
-                intent_dir,
-                response_dir,
-                workspace_dir,
-                backend,
-                backend_config,
-            });
+            name,
+            intent_dir,
+            response_dir,
+            workspace_dir,
+            backend,
+            backend_config,
+        });
     }
 
     Ok(InterpolatedRaw {

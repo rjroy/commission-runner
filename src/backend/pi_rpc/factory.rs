@@ -207,8 +207,8 @@ fn truncate_stderr(s: &str) -> String {
     out
 }
 
-
-#[cfg(test)]mod tests {
+#[cfg(test)]
+mod tests {
     use super::*;
 
     use std::fs;

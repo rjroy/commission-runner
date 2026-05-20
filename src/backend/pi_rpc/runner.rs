@@ -1076,7 +1076,7 @@ mod tests {
     // --- build_subprocess_args tests ---------------------------------------
 
     fn minimal_config() -> PiRpcBackendConfig {
-        serde_json::from_str(r#"{}"#).expect("minimal config")
+        serde_json::from_str(r"{}").expect("minimal config")
     }
 
     #[test]
