@@ -1,7 +1,7 @@
 ---
 title: "Dependency security audit: commission runner service"
 date: 2026-05-09
-status: draft
+status: approved
 tags: [audit, security, dependencies, rust, integration]
 modules: [commission-runner]
 related: [.lore/work/plans/commission-runner-service.md, .lore/work/audits/foundation-and-backend-trait.md]

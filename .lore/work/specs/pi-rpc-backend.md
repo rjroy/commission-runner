@@ -1,7 +1,7 @@
 ---
 title: Pi RPC Backend
 date: 2026-05-13
-status: draft
+status: approved
 tags: [backend, pi, pi-agent, rpc, subprocess, rust]
 modules: [commission-runner]
 related:

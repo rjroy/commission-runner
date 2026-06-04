@@ -1,7 +1,7 @@
 ---
 title: "Implementation plan: commission runner service"
 date: 2026-05-08
-status: draft
+status: approved
 tags: [plan, runner, orchestration, file-watcher, workers, hot-reload, integration-tests]
 modules: [commission-runner]
 related: [

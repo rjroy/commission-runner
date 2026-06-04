@@ -1,7 +1,7 @@
 ---
 title: "Dependency security audit: Claude SDK backend"
 date: 2026-05-09
-status: draft
+status: approved
 tags: [audit, security, dependencies, rust, claude, sdk, supply-chain]
 modules: [commission-runner]
 related: [.lore/work/plans/claude-sdk-backend.md, .lore/work/audits/foundation-and-backend-trait.md]

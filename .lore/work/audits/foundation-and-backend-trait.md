@@ -1,7 +1,7 @@
 ---
 title: "Dependency security audit: foundation and backend trait"
 date: 2026-05-09
-status: draft
+status: approved
 tags: [audit, security, dependencies, rust, cargo]
 modules: [commission-runner]
 related: [.lore/work/plans/foundation-and-backend-trait.md]
