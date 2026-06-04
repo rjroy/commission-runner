@@ -1,7 +1,7 @@
 ---
 title: "Implementation plan: Claude SDK backend"
 date: 2026-05-08
-status: draft
+status: approved
 tags: [plan, backend, claude-sdk, agent, redaction, tokio]
 modules: [commission-runner]
 related: [

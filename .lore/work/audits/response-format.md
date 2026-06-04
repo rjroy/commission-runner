@@ -1,7 +1,7 @@
 ---
 title: "Dependency security audit: response format"
 date: 2026-05-09
-status: draft
+status: approved
 tags: [audit, security, dependencies, rust, yaml, serde_yaml]
 modules: [commission-runner]
 related: [.lore/work/plans/response-format.md, .lore/work/audits/foundation-and-backend-trait.md]

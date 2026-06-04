@@ -1,7 +1,7 @@
 ---
 title: "Implementation plan: drop claude-agent-sdk-rs, replace with direct CLI subprocess"
 date: 2026-05-19
-status: draft
+status: approved
 tags: [plan, security, supply-chain, claude, subprocess, refactor]
 modules: [claude-sdk-backend]
 related:

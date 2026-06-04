@@ -1,7 +1,7 @@
 ---
 title: "Implementation plan: global config schema"
 date: 2026-05-08
-status: draft
+status: approved
 tags: [plan, config, toml, hot-reload, env-interpolation, redaction]
 modules: [commission-runner]
 related: [.lore/work/specs/global-config-schema.md, .lore/work/plans/foundation-and-backend-trait.md, .lore/work/audits/global-config-schema.md]

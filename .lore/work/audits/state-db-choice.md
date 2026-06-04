@@ -1,7 +1,7 @@
 ---
 title: "Dependency security audit: state DB choice"
 date: 2026-05-09
-status: draft
+status: approved
 tags: [audit, security, dependencies, rust, sqlite, rusqlite]
 modules: [commission-runner]
 related: [.lore/work/plans/state-db-choice.md, .lore/work/audits/foundation-and-backend-trait.md]

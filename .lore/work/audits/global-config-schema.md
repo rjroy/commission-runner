@@ -1,7 +1,7 @@
 ---
 title: "Dependency security audit: global config schema"
 date: 2026-05-09
-status: draft
+status: approved
 tags: [audit, security, dependencies, rust, toml, notify]
 modules: [commission-runner]
 related: [.lore/work/plans/global-config-schema.md, .lore/work/audits/foundation-and-backend-trait.md]
